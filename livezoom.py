@@ -3,7 +3,7 @@
 livezoom.py — 桌面圆形放大镜（基于 pyminiwebview 透明桌宠模式）
 
 需求映射
-- 圆形区域显示鼠标附近的放大内容   : WGC/DXGI 抓屏 -> base64 -> 页面 Canvas（圆形裁剪）
+- 圆形区域显示鼠标附近的放大内容   : WGC 抓屏 -> base64 -> 页面 Canvas（圆形裁剪）
 - 大小 / 倍数可调                  : CFG["diameter"] / CFG["zoom"]
 - 边框线型 / 颜色 / 无边框可调       : CFG["border_*"]
 - 可拖动位置                        : 按住 Alt 临时取消点击穿透，用 __window_start_move() 拖
@@ -163,18 +163,21 @@ livezoom.py — 桌面圆形放大镜（基于 pyminiwebview 透明桌宠模式�
 __version__ = "0.19.4"
 
 import base64
-from array import array
-import math
-import struct
-import zlib
-import json
-import random
-import subprocess
 import ctypes
 import ctypes.wintypes as wt
+import json
+import math
+import os
+import random
+import struct
+import subprocess
+import sys
 import threading
 import time
 import traceback
+import zlib
+from array import array
+from collections import OrderedDict
 
 _NATIVE_ERRORS = (OSError, AttributeError, TypeError, ValueError, RuntimeError,
                   ctypes.ArgumentError)
@@ -253,18 +256,34 @@ try:
 except _NATIVE_ERRORS:
     _psapi = None
 
+
+class ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", wt.DWORD),
+        ("PageFaultCount", wt.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
 def _rss_mb():
-    """进程工作集（MB）。PROCESS_MEMORY_COUNTERS: DWORD cb + DWORD PageFaultCount
-    占第一个 size_t，随后 PeakWorkingSetSize=1、WorkingSetSize=2。失败返回 -1。"""
+    """返回进程工作集（MB），读取失败返回 -1。"""
     if _psapi is None:
         return -1.0
-    class _PMI(ctypes.Structure):
-        _fields_ = [("v", ctypes.c_byte * 80)]
-    pmi = _PMI()
-    if _psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(pmi), 80):
-        vals = ctypes.cast(ctypes.byref(pmi), ctypes.POINTER(ctypes.c_size_t))
-        return vals[2] / 1048576.0
+    counters = ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    if _psapi.GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        return counters.WorkingSetSize / 1048576.0
     return -1.0
+
+
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 
 shell32 = ctypes.windll.shell32
@@ -298,6 +317,10 @@ user32.DestroyMenu.argtypes = [wt.HMENU]
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+user32.RegisterHotKey.restype = wt.BOOL
+user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wt.BOOL
 user32.SetWindowsHookExW.restype = wt.HHOOK
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, wt.HINSTANCE, wt.DWORD]
 user32.CallNextHookEx.restype = ctypes.c_ssize_t
@@ -314,20 +337,24 @@ user32.PeekMessageW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.UINT, wt.U
 user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
 
 # DPI 感知：必须在创建窗口前调用（否则抓屏物理坐标与窗口逻辑尺寸错位）。
-# SetProcessDpiAwarenessContext 是 Win10 1607+ 才有，老系统降级 SetProcessDPIAware。
+# Python 的清单可能已把进程锁为 Per-Monitor V1；此时进程级 API 返回 ACCESS_DENIED，
+# 但 UI 线程仍可切到 V2。pyminiwebview 随后会识别该上下文，不再误报初始化失败。
+_dpi_aware = False
 if hasattr(user32, "SetProcessDpiAwarenessContext"):
-    # 签名必须在探测成功后才设置：老系统没有该导出，顶部直接 argtypes 会在导入期崩掉
     user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
-    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
-else:
+    user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
+    _dpi_aware = bool(user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))
+    if not _dpi_aware and hasattr(user32, "SetThreadDpiAwarenessContext"):
+        user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetThreadDpiAwarenessContext.restype = wt.HANDLE
+        _dpi_aware = bool(user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4)))
+if not _dpi_aware:
     user32.SetProcessDPIAware()
 
 # Windows 默认定时器分辨率 15.6ms，会让 time.sleep(21ms) 睡到 30~40ms，拖垮抓帧节拍。
 # 提到 1ms 后高频态才能真正按 fps 跑满；退出时恢复。
 winmm = ctypes.windll.winmm
 winmm.timeBeginPeriod(1)
-
-import sys
 
 _unraisable_orig = sys.unraisablehook
 def _unraisable_quiet(args):
@@ -343,7 +370,6 @@ sys.unraisablehook = _unraisable_quiet
 # 防 Chromium 遮挡后台化：红果等 topmost 应用前台时，遮挡追踪器按矩形判定本窗口
 # "被完全遮挡"，渲染器被后台化——JS 照跑、帧照收，但合成器停帧（画面冻结、日志全绿）。
 # WebView2 在浏览器进程启动时读取此环境变量，须在创建 WebView 之前设置。
-import os
 os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
     "--disable-backgrounding-occluded-windows "   # 关键：被遮挡也不后台化
     "--disable-backgrounding-timer-throttling "
@@ -511,6 +537,8 @@ class TrayIcon:
         nid.hIcon = self.icon
         nid.szTip = tip[:127]
         if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+            user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
             raise ctypes.WinError(descr="Shell_NotifyIconW 失败")
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
@@ -532,21 +560,27 @@ class TrayIcon:
                 user32.AppendMenuW(menu, 0x0800, 0, None)            # MF_SEPARATOR
                 user32.AppendMenuW(menu, 0x0000, ID_TRAY_EXIT, "退出")
                 user32.SetForegroundWindow(hwnd)
-                cmd = user32.TrackPopupMenu(menu, 0x0128,   # RETURNCMD|RIGHTALIGN|BOTTOMALIGN
-                                            pt.x, pt.y, 0, hwnd, None)
-                user32.PostMessageW(hwnd, 0x0000, 0, 0)  # WM_NULL：让菜单正确消失
-                user32.DestroyMenu(menu)
+                try:
+                    cmd = user32.TrackPopupMenu(
+                        menu, 0x0128,  # RETURNCMD|RIGHTALIGN|BOTTOMALIGN
+                        pt.x, pt.y, 0, hwnd, None)
+                    user32.PostMessageW(hwnd, 0x0000, 0, 0)  # WM_NULL：让菜单正确消失
+                finally:
+                    user32.DestroyMenu(menu)
                 if cmd:
                     self.on_command(cmd)
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def close(self):
+        if not self.hwnd:
+            return
         nid = NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
         nid.hWnd = self.hwnd
         nid.uID = 1
         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
         user32.DestroyWindow(self.hwnd)
+        self.hwnd = None
 
 # ------------------------- LL 键盘钩子（热键兜底） -------------------------
 _LL_HOOK = None
@@ -688,7 +722,7 @@ class AsyncWindowFilter:
                             back_index = 1 - back_index
                             if not announced:
                                 announced = True
-                                print("[filter] WGC/DXGI + PrintWindow 后台重建已启用", flush=True)
+                                print("[filter] WGC + PrintWindow 后台重建已启用", flush=True)
                 # noinspection PyBroadException
                 except Exception as e:
                     print(f"[filter] 后台重建异常: {type(e).__name__}: {e}", flush=True)
@@ -788,20 +822,31 @@ class AsyncWindowFilter:
 
 
 class CursorCtx:
-    """读取光标精灵；屏幕像素完全由 WGC/DXGI 提供。"""
+    """读取光标精灵；屏幕像素完全由 WGC 提供。"""
+    _CACHE_LIMIT = 32
+
     def __init__(self):
         self.screen = user32.GetDC(None)
         self.mem = gdi32.CreateCompatibleDC(self.screen)
         self._mono = {}
-        self._sprites = {}
+        self._sprites = OrderedDict()
         self._sprite_refresh = {}
         self._animation_poll = 0.0
         self._animation_item = None
         self._animation_visible = False
 
+    def _store_sprite(self, hcursor, sprite):
+        self._sprites[hcursor] = sprite
+        self._sprites.move_to_end(hcursor)
+        while len(self._sprites) > self._CACHE_LIMIT:
+            evicted, _ = self._sprites.popitem(last=False)
+            self._mono.pop(evicted, None)
+            self._sprite_refresh.pop(evicted, None)
+
     def _sprite(self, hcursor, refresh=False):
         cached = self._sprites.get(hcursor)
         if cached is not None and not refresh:
+            self._sprites.move_to_end(hcursor)
             return cached
         ii = ICONINFO()
         if not user32.GetIconInfo(hcursor, ctypes.byref(ii)):
@@ -844,7 +889,7 @@ class CursorCtx:
                 and_m = self._mask_bits(and_p, w, h, stride, _BIT_ONE)
                 xor_m = self._mask_bits(xor_p, w, h, stride, _BIT_ONE)
                 result = (None, and_m, xor_m, ii.xHotspot, ii.yHotspot, w, h)
-            self._sprites[hcursor] = result
+            self._store_sprite(hcursor, result)
             return result
         finally:
             if ii.hbmMask:
@@ -1001,48 +1046,44 @@ class CursorCtx:
         return cw, ch, stride, xor_p, and_p
 
     def close(self):
+        self._sprites.clear()
+        self._mono.clear()
+        self._sprite_refresh.clear()
+        self._animation_item = None
         gdi32.DeleteDC(self.mem)
         user32.ReleaseDC(None, self.screen)
 
 
-# ------------------------- DXGI Desktop Duplication 快速抓屏 -------------------------
-# BitBlt 的 ~10ms 是「每次调用向 DWM 买同步门票」的固定税；DDA 直接消费合成器产出：
-# AcquireNextFrame 非阻塞取最新桌面纹理，CopySubresourceRegion 只拷需要的 w×h，
-# Map 读回 BGRA。附带红利：桌面纹理含系统光标（DrawIconEx hack 与抓不到
-# 合成光标的问题一并消失）、无新帧时内容必然未变（与哨兵/reskip 逻辑完美契合）、
-# 尊重 WDA_EXCLUDEFROMCAPTURE（自捕获防护沿用）。任一环节失败即整体回退 BitBlt。
-# 注意：COM vtable 索引经仔细核对但在沙箱无法实测，首跑如有异常请带日志反馈。
+# ------------------------- WGC 共用的 D3D11 类型 -------------------------
 try:
     _d3d11 = ctypes.windll.d3d11
 except _NATIVE_ERRORS:
     _d3d11 = None
+
+
 class _GUID(ctypes.Structure):
     _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD),
                 ("Data4", wt.BYTE * 8)]
 
-def _mk_guid(d1, d2, d3, d4):
-    g = _GUID()
-    g.Data1, g.Data2, g.Data3 = d1, d2, d3
-    g.Data4 = (wt.BYTE * 8)(*d4)
-    return g
 
-_IID_ID3D11Texture2D = _mk_guid(0x6F15AAF2, 0xD208, 0x4E89, (0x9A,0xB4,0x48,0x95,0x35,0xD3,0x4F,0x9C))
-_IID_IDXGIDevice     = _mk_guid(0x54EC77FA, 0x1377, 0x44E6, (0x8C,0x32,0x88,0xFD,0x5F,0x44,0xC8,0x4C))
-_IID_IDXGIOutput1    = _mk_guid(0x00CDDEA8, 0x939B, 0x4B83, (0xA3,0x40,0xA6,0x85,0x22,0x66,0x66,0xCC))
-_IID_IDXGIResource   = _mk_guid(0x035F3AB4, 0x482E, 0x4E50, (0xB4,0x1F,0x8A,0x7F,0x8B,0xD8,0x96,0x0B))
+def _make_guid(d1, d2, d3, d4):
+    guid = _GUID()
+    guid.Data1, guid.Data2, guid.Data3 = d1, d2, d3
+    guid.Data4 = (wt.BYTE * 8)(*d4)
+    return guid
 
-_DXGI_FORMAT_B8G8R8A8_UNORM = 87
-_D3D11_USAGE_STAGING = 3
-_D3D11_CPU_ACCESS_READ = 0x20000
-_DXGI_ERROR_ACCESS_LOST = 0x887A0026
-_DXGI_ERROR_WAIT_TIMEOUT = 0x887A0027
 
-class _D3D11Box(ctypes.Structure):
-    _fields_ = [("left", wt.UINT), ("top", wt.UINT), ("front", wt.UINT),
-                ("right", wt.UINT), ("bottom", wt.UINT), ("back", wt.UINT)]
+_IID_ID3D11Texture2D = _make_guid(
+    0x6F15AAF2, 0xD208, 0x4E89,
+    (0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C))
+_IID_IDXGIDevice = _make_guid(
+    0x54EC77FA, 0x1377, 0x44E6,
+    (0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C))
+
 
 class _D3D11Mapped(ctypes.Structure):
     _fields_ = [("pData", ctypes.c_void_p), ("RowPitch", wt.UINT), ("DepthPitch", wt.UINT)]
+
 
 class _D3D11Tex2DDesc(ctypes.Structure):
     _fields_ = [("Width", wt.UINT), ("Height", wt.UINT), ("MipLevels", wt.UINT),
@@ -1050,330 +1091,6 @@ class _D3D11Tex2DDesc(ctypes.Structure):
                 ("SampleCount", wt.UINT), ("SampleQuality", wt.UINT),
                 ("Usage", wt.UINT), ("BindFlags", wt.UINT),
                 ("CPUAccessFlags", wt.UINT), ("MiscFlags", wt.UINT)]
-
-class _DxgiOutduplFrameInfo(ctypes.Structure):
-    _fields_ = [("LastPresentTime", ctypes.c_int64), ("LastMouseUpdateTime", ctypes.c_int64),
-                ("AccumulatedFrames", wt.UINT), ("RectsCoalesced", wt.BOOL),
-                ("ProtectedContentMaskedOut", wt.BOOL),
-                ("PointerX", ctypes.c_long), ("PointerY", ctypes.c_long),
-                ("PointerVisible", wt.BOOL), ("Pad", wt.UINT),
-                ("TotalMetadataBufferSize", wt.UINT), ("PointerShapeBufferSize", wt.UINT)]
-
-class _DxgiOutputDesc(ctypes.Structure):
-    _fields_ = [("DeviceName", wt.WCHAR * 32), ("DesktopCoordinates", wt.RECT),
-                ("AttachedToDesktop", wt.BOOL), ("Rotation", wt.UINT), ("Monitor", wt.HMONITOR)]
-
-def _vfn(ptr, idx, restype, argtypes):
-    """按 vtable 索引取 COM 方法，返回已绑定 this 的函数（IUnknown 3 + IDXGIObject 4
-    = 基址 7 起算各接口自身方法）。调用时不用再传对象指针。"""
-    vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
-    proto = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
-    fn = proto(vt[idx])
-    return lambda *args: fn(ptr, *args)
-
-class DDACapture:
-    """DXGI Desktop Duplication 抓屏。grab(x,y,w,h) 返回内部 BGRA 缓冲；
-    无新帧时返回上一缓冲（内容必然未变）。失败返回 None 由调用方回退 BitBlt。"""
-    def _err(self, where, msg):
-        """首错打印一次——静默回退是安全设计，但首因必须留证。
-        msg 可为异常对象或错误描述（如 hex(hr)）。"""
-        if not getattr(self, "_err_reported", False):
-            self._err_reported = True
-            print(f"[dda] {where}（此后静默回退 BitBlt）: {msg}", flush=True)
-
-    def __init__(self):
-        self.ok = False
-        self._fails = 0   # 输出级连续失败计数；持续失败则整会话禁用，免每帧重试烧钱
-        self.last_blt = self.last_dib = 0.0
-        self.dev = self.ctx = None
-        self.outputs = {}      # index -> {dupl, left, top, staging, sw, sh}
-        self.buf = None
-        self.w = self.h = 0
-        if _d3d11 is None:
-            return
-        self.adapter = None
-        self.factory = None
-        self._mode = None     # "unknown"（显式适配器+UNKNOWN）或 "hardware"（NULL+HARDWARE）
-        try:
-            self._make_device("unknown")   # DDA 规范路径优先
-        except _NATIVE_ERRORS:
-            pass
-        if not self.dev:
-            try:
-                self._make_device("hardware")
-            except _NATIVE_ERRORS:
-                pass
-        self.ok = bool(self.dev)
-
-    def _make_device(self, mode):
-        if self.dev:
-            try: _vfn(self.dev, 2, wt.ULONG, [])( )
-            except _NATIVE_ERRORS: pass
-            self.dev = self.ctx = None
-        for i in list(self.outputs):
-            self._drop(i)
-        create = ctypes.WINFUNCTYPE(ctypes.c_long,
-                    ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wt.UINT,
-                    ctypes.c_void_p, wt.UINT, wt.UINT,
-                    ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int),
-                    ctypes.POINTER(ctypes.c_void_p))(("D3D11CreateDevice", _d3d11))
-        dev = ctypes.c_void_p(); ctx = ctypes.c_void_p()
-        adapter = None
-        if mode == "unknown":
-            try:
-                dxgi = ctypes.windll.dxgi
-                factory = ctypes.c_void_p()
-                iid_factory = _mk_guid(0xAEC22FB8, 0x76F3, 0x4639,
-                                       (0x9B,0xE0,0x28,0xEB,0x43,0xA6,0x7A,0x2E))
-                fcreate = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p,
-                                             ctypes.POINTER(ctypes.c_void_p))(
-                    ("CreateDXGIFactory", dxgi))
-                hr = fcreate(ctypes.byref(iid_factory), ctypes.byref(factory))
-                if hr == 0 and factory:
-                    self.factory = factory
-                    adapter = ctypes.c_void_p()
-                    hr = _vfn(factory, 7, ctypes.c_long,
-                              [wt.UINT, ctypes.POINTER(ctypes.c_void_p)])(0, ctypes.byref(adapter))
-                    if hr != 0:
-                        adapter = None
-                    else:
-                        self.adapter = adapter
-            except _NATIVE_ERRORS:
-                adapter = None
-            if not adapter:
-                raise RuntimeError("unknown 模式需要显式适配器，枚举失败")
-            hr = create(adapter, 0, None, 0x20, None, 0, 7,
-                        ctypes.byref(dev), None, ctypes.byref(ctx))
-        else:
-            hr = create(None, 1, None, 0x20, None, 0, 7,
-                        ctypes.byref(dev), None, ctypes.byref(ctx))
-        if hr != 0 or not dev:
-            raise RuntimeError(f"D3D11CreateDevice hr=0x{hr & 0xFFFFFFFF:08X}")
-        self.dev, self.ctx, self._mode = dev, ctx, mode
-
-    def _output_at(self, px, py):
-        """找包含点 (px,py) 的输出；建不起来返回 None。"""
-        dev = ctypes.cast(self.dev, ctypes.c_void_p)
-        qi = _vfn(dev, 0, ctypes.c_long, [ctypes.c_void_p,
-                                           ctypes.POINTER(ctypes.c_void_p)])
-        for idx in range(8):
-            if idx in self.outputs:
-                o = self.outputs[idx]
-                if o["left"] <= px < o["left"] + (o["rc"].right - o["rc"].left) and \
-                   o["top"] <= py < o["top"] + (o["rc"].bottom - o["rc"].top):
-                    return idx
-            try:
-                dxgi_dev = ctypes.c_void_p()
-                hr = qi(ctypes.byref(_IID_IDXGIDevice), ctypes.byref(dxgi_dev))
-                if hr != 0:
-                    self._err("QI(IDXGIDevice)", f"hr=0x{hr & 0xFFFFFFFF:08X}")
-                    return None
-                adapter = ctypes.c_void_p()
-                # GetAdapter 只有一个出参（IDXGIAdapter**），不是 QI 式两参——
-                # 多塞实参会压坏栈让 hr 变成垃圾值（0.10.3 的静默失败即此因）
-                hr = _vfn(dxgi_dev, 7, ctypes.c_long,
-                          [ctypes.POINTER(ctypes.c_void_p)])(ctypes.byref(adapter))
-                _vfn(dxgi_dev, 2, wt.ULONG, [])( )
-                if hr != 0 or not adapter:
-                    self._err("GetAdapter", f"hr=0x{hr & 0xFFFFFFFF:08X}")
-                    return None
-                output = ctypes.c_void_p()
-                hr = _vfn(adapter, 7, ctypes.c_long, [wt.UINT, ctypes.POINTER(ctypes.c_void_p)])(idx, ctypes.byref(output))
-                _vfn(adapter, 2, wt.ULONG, [])( )
-                if hr != 0 or not output:
-                    self._err("EnumOutputs", f"hr=0x{hr & 0xFFFFFFFF:08X} idx={idx}")
-                    break   # 输出枚举尽
-                desc = _DxgiOutputDesc()
-                _vfn(output, 7, None, [ctypes.c_void_p])(ctypes.byref(desc))
-                rc = desc.DesktopCoordinates
-                out1 = ctypes.c_void_p()
-                hr = _vfn(output, 0, ctypes.c_long,
-                          [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)])(ctypes.byref(_IID_IDXGIOutput1), ctypes.byref(out1))
-                _vfn(output, 2, wt.ULONG, [])( )
-                if hr != 0 or not out1:
-                    self._err("QI(IDXGIOutput1)", f"hr=0x{hr & 0xFFFFFFFF:08X}")
-                    continue
-                dupl = ctypes.c_void_p()
-                # DuplicateOutput 在 IDXGIOutput1 的索引是 22（IUnknown 3 + IDXGIObject 4
-                # + IDXGIOutput 12 + GetDisplayModeList1/FindClosestMatchingMode1/
-                # GetDisplaySurfaceData1 3）——误用 7 会调到 GetDesc，60 字节输出踩穿
-                # 8 字节指针槽导致栈损坏（0.10.6 窗口消失的直接原因）
-                hr = _vfn(out1, 22, ctypes.c_long,
-                          [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)])(
-                              ctypes.c_void_p(self.dev.value), ctypes.byref(dupl))
-                _vfn(out1, 2, wt.ULONG, [])( )
-                if hr != 0 or not dupl:
-                    hr &= 0xFFFFFFFF
-                    if hr == 0x80070057 and getattr(self, "_swap_retry", True):
-                        # 设备与输出错配（混合显卡常见）：切另一创建模式重建后重试一次
-                        self._swap_retry = False
-                        other = "hardware" if self._mode == "unknown" else "unknown"
-                        print(f"[dda] DuplicateOutput E_INVALIDARG（设备/输出错配），"
-                              f"切换 {other} 模式重建", flush=True)
-                        try:
-                            self._make_device(other)
-                            return self._output_at(px, py)
-                        except _NATIVE_ERRORS as e:
-                            self._err("设备重建", e)
-                            return None
-                    self._err("DuplicateOutput", f"hr=0x{hr:08X} idx={idx}")
-                    continue
-                self.outputs[idx] = {"dupl": dupl, "rc": rc,
-                                     "left": rc.left, "top": rc.top,
-                                     "staging": None, "sw": 0, "sh": 0}
-                if rc.left <= px < rc.right and rc.top <= py < rc.bottom:
-                    return idx
-            except _NATIVE_ERRORS as e:
-                self._err("output_at", e)
-                return None
-        return None
-
-    def _staging(self, o, w, h):
-        if o["staging"] is not None and o["sw"] == w and o["sh"] == h:
-            return o["staging"]
-        if o["staging"]:
-            _vfn(o["staging"], 2, wt.ULONG, [])( )
-        desc = _D3D11Tex2DDesc(w, h, 1, 1, _DXGI_FORMAT_B8G8R8A8_UNORM,
-                                 1, 0, _D3D11_USAGE_STAGING, 0, _D3D11_CPU_ACCESS_READ, 0)
-        tex = ctypes.c_void_p()
-        hr = _vfn(self.dev, 5, ctypes.c_long,
-                  [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)])(
-                      ctypes.byref(desc), None, ctypes.byref(tex))
-        if hr != 0 or not tex:
-            self._err("CreateTexture2D(staging)", f"hr=0x{hr & 0xFFFFFFFF:08X}")
-            return None
-        o["staging"], o["sw"], o["sh"] = tex, w, h
-        return tex
-
-    def grab(self, x, y, w, h):
-        t0 = time.perf_counter()
-        if not self.ok:
-            return None
-        if (w, h) != (self.w, self.h):
-            self.buf = (ctypes.c_ubyte * (w * h * 4))()
-            self.w, self.h = w, h
-        idx = self._output_at(x + w // 2, y + h // 2)
-        if idx is None:
-            self._fails += 1
-            if self._fails >= 3:
-                self.ok = False
-                print("[dda] 输出持续不可用，本次会话禁用 DDA（回退 BitBlt）", flush=True)
-            self._err("grab", "无可用输出（输出枚举全部失败）")
-            return None
-        o = self.outputs[idx]
-        fi = _DxgiOutduplFrameInfo()
-        res = ctypes.c_void_p()
-        hr = 0
-        for attempt in range(6):
-            try:
-                hr = _vfn(o["dupl"], 14, ctypes.c_long,
-                          [wt.UINT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)])(
-                              0, ctypes.byref(fi), ctypes.byref(res))
-                hr &= 0xFFFFFFFF    # c_long 有符号：0x8xxxxxxx 错误码读回是负数，
-                                    # 不归一则所有与具体错误码的比较（含 WAIT_TIMEOUT）全部失效
-            except _NATIVE_ERRORS as e:
-                self._err("AcquireNextFrame", e)
-                return None
-            if hr != 0x887A0001:          # INVALID_CALL：部分环境首调需 warm-up，短重试
-                break
-            time.sleep(0.08)
-        if hr == 0x887A0001:
-            # 安全探针：GetDesc(7) 验证 duplication 句柄真实性（大缓冲承接，无溢出风险）
-            try:
-                class _OD(ctypes.Structure):
-                    _fields_ = [("ModeWidth", wt.UINT), ("ModeHeight", wt.UINT),
-                                ("ModeFormat", wt.UINT), ("ModeScanlineOrdering", wt.UINT),
-                                ("ModeScaling", wt.UINT), ("Rotation", wt.UINT),
-                                ("DesktopImageInSystemMemory", wt.BOOL)]
-                desc = _OD()
-                hr2 = _vfn(o["dupl"], 7, ctypes.c_long, [ctypes.c_void_p])(ctypes.byref(desc))
-                self._err("AcquireNextFrame",
-                          f"hr=0x{hr:08X} 重试6次无效；GetDesc hr=0x{hr2 & 0xFFFFFFFF:08X} "
-                          f"({desc.ModeWidth}x{desc.ModeHeight})")
-            except _NATIVE_ERRORS as e2:
-                self._err("AcquireNextFrame", f"hr=0x{hr:08X} 且 GetDesc 探针异常: {e2}")
-            self._drop(idx)
-            self._fails += 1
-            if self._fails >= 3:
-                self.ok = False
-                print("[dda] 帧交付持续被拒（驱动/策略层封锁），本次会话禁用 DDA"
-                      "（回退 BitBlt）；WGC 路径为剩余升级选项", flush=True)
-            return None
-        self._fails = 0
-        if hr == _DXGI_ERROR_WAIT_TIMEOUT:
-            self.last_blt = time.perf_counter() - t0
-            self.last_dib = 0.0
-            return self.buf          # 无新帧：内容必然未变，直接复用缓冲
-        if hr != 0:
-            self._err("AcquireNextFrame",
-                      f"hr=0x{hr & 0xFFFFFFFF:08X}"
-                      + (" ACCESS_LOST(重建中)" if hr == _DXGI_ERROR_ACCESS_LOST else ""))
-            self._drop(idx)          # 丢弃，下次重建
-            return None
-        try:
-            tex = ctypes.c_void_p()
-            _vfn(res, 0, ctypes.c_long,
-                 [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)])(ctypes.byref(_IID_ID3D11Texture2D), ctypes.byref(tex))
-            staging = self._staging(o, w, h)
-            if not staging:
-                _vfn(res, 2, wt.ULONG, [])( ); _vfn(o["dupl"], 13, ctypes.c_long, [])( )
-                return None
-            sx, sy = x - o["left"], y - o["top"]
-            box = _D3D11Box(max(0, sx), max(0, sy), 0,
-                             max(0, sx) + w, max(0, sy) + h, 1)
-            t1 = time.perf_counter()
-            _vfn(self.ctx, 34, None,
-                 [ctypes.c_void_p, wt.UINT, wt.UINT, wt.UINT, wt.UINT,
-                  ctypes.c_void_p, wt.UINT, ctypes.c_void_p])(
-                      staging, 0, 0, 0, 0, tex, 0, ctypes.byref(box))
-            mapped = _D3D11Mapped()
-            hr = _vfn(self.ctx, 14, ctypes.c_long,
-                      [ctypes.c_void_p, wt.UINT, wt.UINT, wt.UINT, ctypes.c_void_p])(
-                          staging, 0, 1, 0, ctypes.byref(mapped))
-            if hr != 0:
-                _vfn(res, 2, wt.ULONG, [])( ); _vfn(tex, 2, wt.ULONG, [])( )
-                _vfn(o["dupl"], 13, ctypes.c_long, [])( )
-                return None
-            t2 = time.perf_counter()
-            pitch = mapped.RowPitch
-            for r in range(h):
-                ctypes.memmove(ctypes.addressof(self.buf) + r * w * 4,
-                               mapped.pData + r * pitch, w * 4)
-            _vfn(self.ctx, 15, None, [ctypes.c_void_p, wt.UINT])(staging, 0)
-            _vfn(res, 2, wt.ULONG, [])( )
-            _vfn(tex, 2, wt.ULONG, [])( )
-            _vfn(o["dupl"], 13, ctypes.c_long, [])( )
-            self.last_blt = t1 - t0 + (t2 - t1)
-            self.last_dib = time.perf_counter() - t2
-            return self.buf
-        except _NATIVE_ERRORS as e:
-            self._err("grab", e)
-            return None
-
-    def _drop(self, idx):
-        o = self.outputs.pop(idx, None)
-        if o:
-            try:
-                if o["staging"]: _vfn(o["staging"], 2, wt.ULONG, [])( )
-                _vfn(o["dupl"], 2, wt.ULONG, [])( )
-            except _NATIVE_ERRORS:
-                pass
-
-    def close(self):
-        for i in list(self.outputs):
-            self._drop(i)
-        if getattr(self, "adapter", None):
-            try: _vfn(self.adapter, 2, wt.ULONG, [])( )
-            except _NATIVE_ERRORS: pass
-        if getattr(self, "factory", None):
-            try: _vfn(self.factory, 2, wt.ULONG, [])( )
-            except _NATIVE_ERRORS: pass
-        if self.dev:
-            try: _vfn(self.dev, 2, wt.ULONG, [])( )
-            except _NATIVE_ERRORS: pass
-        if self.ctx:
-            try: _vfn(self.ctx, 2, wt.ULONG, [])( )
-            except _NATIVE_ERRORS: pass
 
 
 # ------------------------- 自有 WGC（WinRT ABI，无 capturekit） -------------------------
@@ -2774,7 +2491,6 @@ def main():
         if is_running_as_admin():
             print("[admin] 当前已是管理员权限", flush=True)
         elif relaunch_as_admin():
-            winmm.timeEndPeriod(1)
             return
 
     running: bool = True           # 显式标注 bool，避免 Pylance 字面量窄化
@@ -2811,7 +2527,7 @@ def main():
 
     cursor_ctx = CursorCtx()               # 唯一光标合成点，定时刷新动画图像
     wgc = WGCapture()                      # 全帧纯桌面；真实光标仅由 JS 独立层绘制
-    print(f"[capture] WGC/DXGI 可用={wgc.ok}", flush=True)
+    print(f"[capture] WGC 可用={wgc.ok}", flush=True)
 
     win = FramelessWindow(
         width=DMAX, height=DMAX,
@@ -3224,15 +2940,15 @@ def main():
             view.dispatch(lambda: view.terminate())
 
     def control_loop():
-        def try_reg(fid, mods, vk):
-            # W/A 双名兜底：个别系统 user32 导出异常时至少诊断清楚，不让线程崩掉
-            for name in ("RegisterHotKeyW", "RegisterHotKeyA"):
+        def try_reg(fid, mods, virtual_key):
+            # 标准导出名优先，保留 W/A 名称以兼容异常的用户态导出环境。
+            for name in ("RegisterHotKey", "RegisterHotKeyW", "RegisterHotKeyA"):
                 fn = getattr(user32, name, None)
                 if fn is None:
                     continue
                 fn.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
                 fn.restype = wt.BOOL
-                if fn(None, fid, mods, vk):
+                if fn(None, fid, mods, virtual_key):
                     return name
             return None
         # 托盘：RegisterHotKey 不可用机器上的主控入口
@@ -3280,31 +2996,36 @@ def main():
             def _on_alt(down):
                 view.dispatch(lambda d=down: apply_click_through(not d))
 
-            def _on_ll_key(vk):
-                if not registered[vk]:       # 已注册成功的热键仍走 WM_HOTKEY，避免双触发
-                    on_hotkey(vk == VK_H)
+            def _on_ll_key(virtual_key):
+                if not registered[virtual_key]:  # 已注册成功的热键仍走 WM_HOTKEY，避免双触发
+                    on_hotkey(virtual_key == VK_H)
 
             if install_ll_hook(_on_ll_key, on_alt=_on_alt):
                 print("[hotkey] LL 钩子已安装（含拖动键即时穿透切换）", flush=True)
             else:
                 print("[hotkey] LL 钩子安装失败，已注册热键与托盘仍可用", flush=True)
         msg = wt.MSG()
-        while True:
-            if not bool(running):   # bool() 阻断 Pylance 字面量窄化，防误报不可达
-                break
-            if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
-                break
-            if msg.message == 0x0312:                      # WM_HOTKEY
-                if msg.wParam == HOTKEY_TOGGLE:
-                    on_hotkey(True)
-                elif msg.wParam == HOTKEY_WAKE:
-                    on_hotkey(False)
-            user32.TranslateMessage(ctypes.byref(msg))     # 托盘窗口消息需要分发
-            user32.DispatchMessageW(ctypes.byref(msg))
-        if _LL_HOOK:
-            user32.UnhookWindowsHookEx(_LL_HOOK)
-        if tray:
-            tray.close()
+        try:
+            while True:
+                if not bool(running):   # bool() 阻断 Pylance 字面量窄化，防误报不可达
+                    break
+                if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
+                    break
+                if msg.message == 0x0312:                  # WM_HOTKEY
+                    if msg.wParam == HOTKEY_TOGGLE:
+                        on_hotkey(True)
+                    elif msg.wParam == HOTKEY_WAKE:
+                        on_hotkey(False)
+                user32.TranslateMessage(ctypes.byref(msg))  # 托盘窗口消息需要分发
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            for vk, hotkey_id in ((VK_H, HOTKEY_TOGGLE), (VK_M, HOTKEY_WAKE)):
+                if registered[vk]:
+                    user32.UnregisterHotKey(None, hotkey_id)
+            if _LL_HOOK:
+                user32.UnhookWindowsHookEx(_LL_HOOK)
+            if tray:
+                tray.close()
 
     tids = {}   # 线程原生 ID（control_loop 用于接收退出通知）
     def control_loop_tid():
@@ -3355,6 +3076,7 @@ def main():
         hide_system_cursor(False)
         cursor_ctx.close()
         wgc.close()
+        kernel32.SetConsoleCtrlHandler(ctypes.cast(_ctrl_cb, ctypes.c_void_p), False)
         # 让 WebView2 走 WM_DESTROY 正常销毁再退出，缓解 Chromium 退出时
         # "Chrome_WidgetWin_0 Error=1412"（类注销时仍有窗口未销毁）的噪音。
         # 无害但碍眼；若仍出现，属库内部销毁顺序，不影响功能。
@@ -3362,7 +3084,6 @@ def main():
             user32.DestroyWindow(get_host())
         except OSError:                    # ctypes 失败抛 WinError(OSError 子类)
             pass
-        winmm.timeEndPeriod(1)
         qmsg = wt.MSG()
         for _ in range(200):
             if not user32.PeekMessageW(ctypes.byref(qmsg), None, 0, 0, 0x0001):  # PM_REMOVE
@@ -3380,3 +3101,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         print("[exit] KeyboardInterrupt 在 __main__ 层拦截", flush=True)
+    finally:
+        winmm.timeEndPeriod(1)
