@@ -20,14 +20,14 @@ LiveZoom 使用自有 Windows Graphics Capture（WGC）采集桌面，通过 Web
 - Windows 10 / Windows 11，目前主要在 Windows 11 上验证。
 - Python 3.10 或更高版本，推荐使用 Python 3.13。
 - WebView2 Runtime；多数最新版 Windows 已预装。
-- `pyminiwebview >= 0.1.9`。
+- `pyminiwebview == 0.1.12`（通过 TestPyPI 安装）。
 
 ## 安装与运行
 
 ```bash
 git clone https://github.com/RonTang/livezoom.git
 cd livezoom
-python -m pip install "pyminiwebview>=0.1.9"
+python -m pip install --index-url https://test.pypi.org/simple/ --no-deps pyminiwebview==0.1.12
 python livezoom.py
 ```
 
@@ -130,7 +130,7 @@ livezoom/
 LiveZoom is a smooth, lightweight and recording-friendly desktop magnifier for Windows. It features a custom WGC capture pipeline, real animated cursors, adaptive frame rates, multiple high-quality scaling algorithms, PPT fullscreen integration, and a recording-visible mode designed to prevent recursive self-capture.
 
 ```bash
-python -m pip install "pyminiwebview>=0.1.9"
+python -m pip install --index-url https://test.pypi.org/simple/ --no-deps pyminiwebview==0.1.12
 python livezoom.py
 ```
 
