@@ -1,5 +1,5 @@
 """
-livezoom.py — Windows 桌面圆形放大镜。
+livezoom.py — Windows 桌面放大镜。
 
 WGC 采集桌面，WebView2 Canvas 显示放大内容；支持托盘、全局快捷键、
 PPT 全屏联动、录屏可见模式和真实光标动画。
@@ -14,7 +14,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.26.0"
+__version__ = "0.27.6"
 
 import base64
 import ctypes
@@ -31,6 +31,7 @@ import winreg
 import zlib
 from array import array
 from collections import OrderedDict
+from contextlib import ExitStack
 
 _NATIVE_ERRORS = (OSError, AttributeError, TypeError, ValueError, RuntimeError,
                   ctypes.ArgumentError)
@@ -76,6 +77,8 @@ user32.PaintDesktop.argtypes = [wt.HDC]
 user32.PaintDesktop.restype = wt.BOOL
 user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.IsWindowVisible.restype = wt.BOOL
+user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.MonitorFromWindow.restype = wt.HANDLE
 user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
@@ -152,6 +155,10 @@ def _rss_mb():
 
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 
+dwmapi = ctypes.windll.dwmapi
+dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
 shell32 = ctypes.windll.shell32
 shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.c_void_p]
 shell32.IsUserAnAdmin.argtypes = []
@@ -162,6 +169,8 @@ shell32.ShellExecuteW.restype = wt.HINSTANCE
 
 user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
 user32.SetWindowDisplayAffinity.restype = wt.BOOL
+user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.DWORD, wt.BYTE, wt.DWORD]
+user32.SetLayeredWindowAttributes.restype = wt.BOOL
 user32.LoadIconW.restype = wt.HICON
 user32.LoadIconW.argtypes = [wt.HINSTANCE, wt.LPCWSTR]
 user32.RegisterClassW.restype = wt.ATOM
@@ -261,15 +270,16 @@ _BIT_ZERO = tuple(bytes(1 - ((value >> bit) & 1) for bit in range(7, -1, -1))
                   for value in range(256))
 
 import pyminiwebview
-from pyminiwebview_win32 import FramelessWindow
+from pyminiwebview_win32 import FramelessWindow, set_click_through as set_native_click_through
 from pyminiwebview_helpers import call_js
 
 # ------------------------- 配置 -------------------------
-DMIN = 150                     # 可见圆最小直径（物理像素）
-DMAX = 600                     # 窗口物理尺寸（固定不变）；可见圆直径 = CFG["diameter"]（150~600），经 CSS 缩放
+DMIN = 150                     # 可见区域最小宽度/直径（物理像素）
+DMAX = 600                     # 窗口物理尺寸（固定不变）；可见区域尺寸由 CFG["diameter"] 经 CSS 缩放
 
 CFG = {
-    "diameter": 300,            # 可见圆形区域直径（物理像素）：150~600，经 transform 缩放实现
+    "diameter": 300,            # 圆形直径或矩形宽度（物理像素）：150~600，经 transform 缩放实现
+    "shape": "circle",          # circle=圆形 | rectangle=16:9 矩形
     "zoom": 2.0,                # 放大倍数
     "border_width": 3,          # 0 = 无边框
     "border_color": "#FF3B30",  # 边框颜色
@@ -286,7 +296,7 @@ CFG = {
     "low_interval": 0.2,        # 低频抓帧间隔（秒）：鼠标静止且无变化时每这么久抓一帧
     "stable_delay": 0.5,        # high→low 所需连续静默时长；变化会重新计时，防周期闪烁来回切换
     "sentinel_block_px": 32,    # 哨兵目标块边长（源像素）：grid=clamp(ceil(w/块长),2,grid_max)
-                                # 块尺寸随圆大小恒定——块太大漏检小变化（光标占块面积比骤降）
+                                # 块尺寸随镜头宽度恒定——块太大漏检小变化（光标占块面积比骤降）
     "sentinel_grid_max": 16,    # grid 上限：块数=grid²、总采样=块数×每块点数，CPU 随之增长
     "sentinel_samples": 2,      # 高频态每块基础采样（30Hz  regime，必须省 CPU）
     "sentinel_hot_bonus": 4,    # 热区额外采样点数上限（0=关闭热度偏置，纯均匀采样）
@@ -296,7 +306,7 @@ CFG = {
 
     "marker": "cursor",           # cursor=当前坐标合成真实光标（含动画）| cross=红十 | none=无
     "show_cursor": True,          # 当前坐标单次合成真实光标；截图不含原生光标
-    "hide_system_cursor": False,  # 进入可见圆时隐藏系统真实指针；放大画面内的光标不受影响
+    "hide_system_cursor": False,  # 进入可见区域时隐藏系统真实指针；放大画面内的光标不受影响
 }
 DRAG_VK = 0x12                  # 按住临时取消穿透以便拖动：0x12=Alt 0x11=Ctrl 0x10=Shift 0x14=CapsLock
 _DRAG_KEY_ALIASES = {           # LL 钩子通常报告左右键，而非通用修饰键
@@ -351,6 +361,35 @@ class GUID(ctypes.Structure):
     _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD),
                 ("Data4", wt.BYTE * 8)]
 
+
+class MAGIMAGEHEADER(ctypes.Structure):
+    _fields_ = [("width", wt.UINT), ("height", wt.UINT), ("format", GUID),
+                ("stride", wt.UINT), ("offset", wt.UINT), ("cbSize", ctypes.c_size_t)]
+
+
+class MAGTRANSFORM(ctypes.Structure):
+    _fields_ = [("m", ctypes.c_float * 9)]
+
+
+_MAG_CALLBACK = ctypes.WINFUNCTYPE(
+    wt.BOOL, wt.HWND, ctypes.c_void_p, MAGIMAGEHEADER, ctypes.c_void_p,
+    MAGIMAGEHEADER, wt.RECT, wt.RECT, wt.HANDLE)
+_mag = ctypes.windll.Magnification
+_mag.MagInitialize.argtypes = []
+_mag.MagInitialize.restype = wt.BOOL
+_mag.MagUninitialize.argtypes = []
+_mag.MagUninitialize.restype = wt.BOOL
+_mag.MagSetWindowSource.argtypes = [wt.HWND, wt.RECT]
+_mag.MagSetWindowSource.restype = wt.BOOL
+_mag.MagSetWindowTransform.argtypes = [wt.HWND, ctypes.POINTER(MAGTRANSFORM)]
+_mag.MagSetWindowTransform.restype = wt.BOOL
+_mag.MagSetWindowFilterList.argtypes = [wt.HWND, wt.DWORD, ctypes.c_int,
+                                        ctypes.POINTER(wt.HWND)]
+_mag.MagSetWindowFilterList.restype = wt.BOOL
+_mag.MagSetImageScalingCallback.argtypes = [wt.HWND, ctypes.c_void_p]
+_mag.MagSetImageScalingCallback.restype = wt.BOOL
+
+
 class NOTIFYICONDATAW(ctypes.Structure):
     _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT),
                 ("uFlags", wt.UINT), ("uCallbackMessage", wt.UINT),
@@ -372,8 +411,8 @@ WM_QUIT = 0x0012
 WM_TRAY = 0x0401
 ID_TRAY_TOGGLE, ID_TRAY_ZIN, ID_TRAY_ZOUT, ID_TRAY_DIN, ID_TRAY_DOUT, \
     ID_TRAY_ENC, ID_TRAY_SCALE, ID_TRAY_SMOOTH, ID_TRAY_MARKER, ID_TRAY_WAKE, ID_TRAY_CURSOR, \
-    ID_TRAY_EXCLUDE, ID_TRAY_BORDER, ID_TRAY_HIDE_CURSOR, ID_TRAY_EXIT = \
-    1001, 1002, 1003, 1004, 1005, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1006
+    ID_TRAY_EXCLUDE, ID_TRAY_BORDER, ID_TRAY_HIDE_CURSOR, ID_TRAY_SHAPE, ID_TRAY_EXIT = \
+    1001, 1002, 1003, 1004, 1005, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1006
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x01, 0x02, 0x04
 NIM_ADD, NIM_DELETE = 0, 2
 
@@ -426,8 +465,8 @@ class TrayIcon:
                 user32.AppendMenuW(menu, 0x0000, ID_TRAY_WAKE, "PPT 全屏唤醒\tCtrl+Alt+M")
                 user32.AppendMenuW(menu, 0x0000, ID_TRAY_ZIN, "放大 +0.5")
                 user32.AppendMenuW(menu, 0x0000, ID_TRAY_ZOUT, "缩小 -0.5")
-                user32.AppendMenuW(menu, 0x0000, ID_TRAY_DIN, "圆圈加大 +50")
-                user32.AppendMenuW(menu, 0x0000, ID_TRAY_DOUT, "圆圈缩小 -50")
+                user32.AppendMenuW(menu, 0x0000, ID_TRAY_DIN, "放大镜加大 +50")
+                user32.AppendMenuW(menu, 0x0000, ID_TRAY_DOUT, "放大镜缩小 -50")
                 if self.on_build_menu:
                     self.on_build_menu(menu)
                 user32.AppendMenuW(menu, 0x0800, 0, None)            # MF_SEPARATOR
@@ -535,15 +574,20 @@ class _PrintWindowCtx:
         return self.pixels
 
     def render(self, hwnd):
-        rc = wt.RECT()
-        if not user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+        source_rect = wt.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(source_rect)):
             return None
-        w, h = rc.right - rc.left, rc.bottom - rc.top
+        visible_rect = wt.RECT()
+        hr = dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(visible_rect), ctypes.sizeof(visible_rect))
+        if hr < 0:
+            visible_rect = source_rect
+        # PrintWindow 始终从完整窗口原点绘制；不可见边只在复制阶段按 DWM 可见矩形裁掉。
+        w, h = source_rect.right - source_rect.left, source_rect.bottom - source_rect.top
         if w <= 0 or h <= 0 or not self.ensure(w, h):
             return None
         if not user32.PrintWindow(hwnd, self.mem, 0x00000002):
             return None
-        return rc
+        return visible_rect, source_rect
 
     def close(self):
         if self.bmp:
@@ -555,8 +599,170 @@ class _PrintWindowCtx:
         gdi32.DeleteDC(self.mem)
 
 
+def _is_non_rendering_system_overlay(hwnd):
+    """TextInputHost 的覆盖窗会对 PrintWindow 返回成功但不绘制，不能拿空黑图覆盖桌面。"""
+    title = (wt.WCHAR * 256)()
+    user32.GetWindowTextW(hwnd, title, len(title))
+    if title.value not in ("Windows 输入体验", "Windows Input Experience"):
+        return False
+    class_name = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    return class_name.value == "Windows.UI.Core.CoreWindow"
+
+
+def _is_cloaked_window(hwnd):
+    """IsWindowVisible 不包含 DWM cloaked 状态；最小化应用的子窗口可能仍被误枚举。"""
+    cloaked = wt.DWORD()
+    hr = dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+    return hr >= 0 and cloaked.value != 0
+
+
+def _is_lens_render_window(hwnd, rect):
+    """pyminiwebview 的顶层 WebView 与宿主同矩形，但不是 get_host() 返回的 HWND。"""
+    class_name = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    if not class_name.value.startswith("Chrome_WidgetWin_"):
+        return False
+    title = (wt.WCHAR * 256)()
+    user32.GetWindowTextW(hwnd, title, len(title))
+    if title.value != "about:blank":
+        return False
+    window_rect = wt.RECT()
+    return bool(user32.GetWindowRect(hwnd, ctypes.byref(window_rect)) and
+                (window_rect.left, window_rect.top, window_rect.right, window_rect.bottom) == rect)
+
+
+def _lens_exclusion_list(host, rect):
+    windows = [host]
+    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def collect(hwnd, _):
+        if hwnd != host and _is_lens_render_window(hwnd, rect):
+            windows.append(hwnd)
+        return True
+    cb = callback_type(collect)
+    user32.EnumWindows(cb, 0)
+    return windows
+
+
+class _MagnificationCapture:
+    """全透明离屏 Magnification 控件，返回排除镜头后的 DWM 合成背景。"""
+    def __init__(self, get_host):
+        self.get_host = get_host
+        self.ok = False
+        self.host = self.mag = None
+        self._initialized = False
+        self._callback = _MAG_CALLBACK(self._on_frame)
+        self._lock = threading.Lock()
+        self._backs: list[_PixelBuffer | None] = [None, None]
+        self._back_index = 0
+        self._latest = None
+        self._latest_rect = None
+        self._active_rect = None
+        self._waiting = False
+        self._frame_ready = False
+
+    def open(self):
+        if not _mag.MagInitialize():
+            return False
+        self._initialized = True
+        inst = kernel32.GetModuleHandleW(None)
+        ex_style = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
+        self.host = user32.CreateWindowExW(
+            ex_style, "Static", "livezoom_dwm_filter", 0x80000000,
+            0, 0, DMAX, DMAX, None, None, inst, None)
+        self.mag = user32.CreateWindowExW(
+            0, "Magnifier", "", 0x50000000,
+            0, 0, DMAX, DMAX, self.host, None, inst, None)
+        if not self.host or not self.mag:
+            self.close()
+            return False
+        user32.SetLayeredWindowAttributes(self.host, 0, 0, 0x00000002)
+        user32.SetWindowDisplayAffinity(self.host, 0x11)
+        user32.ShowWindow(self.host, 4)
+        matrix = (ctypes.c_float * 9)(1, 0, 0, 0, 1, 0, 0, 0, 1)
+        transform = MAGTRANSFORM(matrix)
+        if not (_mag.MagSetWindowTransform(self.mag, ctypes.byref(transform))
+                and _mag.MagSetImageScalingCallback(
+                    self.mag, ctypes.cast(self._callback, ctypes.c_void_p))):
+            self.close()
+            return False
+        self.ok = True
+        return True
+
+    def _on_frame(self, hwnd, srcdata, srcheader, destdata, destheader,
+                  unclipped, clipped, dirty):
+        if not self._waiting or self._active_rect is None:
+            return True
+        left, top, right, bottom = self._active_rect
+        w, h = right - left, bottom - top
+        if destheader.width != w or destheader.height != h or destheader.stride < w * 4:
+            return True
+        back = self._backs[self._back_index]
+        if back is None or (back.w, back.h) != (w, h):
+            back = self._backs[self._back_index] = _PixelBuffer(w, h)
+        address = destdata + destheader.offset
+        row_bytes = w * 4
+        if destheader.stride == row_bytes:
+            ctypes.memmove(back.address, address, row_bytes * h)
+        else:
+            pixels = ctypes.string_at(address, destheader.stride * h)
+            for row in range(h):
+                back.view[row * row_bytes:(row + 1) * row_bytes] = \
+                    pixels[row * destheader.stride:row * destheader.stride + row_bytes]
+        with self._lock:
+            self._latest, self._latest_rect = back, self._active_rect
+        self._back_index = 1 - self._back_index
+        self._waiting = False
+        self._frame_ready = True
+        return True
+
+    def grab(self, rect):
+        if not self.ok:
+            return None
+        left, top, right, bottom = rect
+        w, h = right - left, bottom - top
+        self._active_rect = rect
+        self._waiting = True
+        self._frame_ready = False
+        flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE
+        user32.SetWindowPos(self.host, None, 0, 0, w, h, flags)
+        user32.SetWindowPos(self.mag, None, 0, 0, w, h, flags)
+        excluded = _lens_exclusion_list(self.get_host(), rect)
+        excluded.append(self.host)
+        hwnds = (wt.HWND * len(excluded))(*excluded)
+        if not (_mag.MagSetWindowFilterList(self.mag, 0, len(excluded), hwnds)
+                and _mag.MagSetWindowSource(self.mag, wt.RECT(left, top, right, bottom))):
+            self.ok = False
+            self._waiting = False
+            return None
+        deadline = time.perf_counter() + 0.1
+        msg = wt.MSG()
+        while not self._frame_ready and time.perf_counter() < deadline:
+            while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0x0001):
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            time.sleep(0.001)
+        self._waiting = False
+        if not self._frame_ready:
+            return None
+        with self._lock:
+            return self._latest, self._latest_rect
+
+    def close(self):
+        self.ok = False
+        if self.mag:
+            user32.DestroyWindow(self.mag)
+            self.mag = None
+        if self.host:
+            user32.DestroyWindow(self.host)
+            self.host = None
+        if self._initialized:
+            _mag.MagUninitialize()
+            self._initialized = False
+
+
 class AsyncWindowFilter:
-    """后台实时重建镜头下方桌面；抓帧线程只复制最新完整背景，不等待 PrintWindow。"""
+    """后台发布 DWM 合成背景；抓帧线程只复制最新完整帧，失败时回退 PrintWindow。"""
     def __init__(self, get_host, is_running, is_recordable):
         self.get_host = get_host
         self.is_running = is_running
@@ -573,29 +779,45 @@ class AsyncWindowFilter:
         backs: list[_PixelBuffer | None] = [None, None]
         back_index = 0
         announced = False
+        mag = _MagnificationCapture(self.get_host)
+        mag_checked = False
         try:
             while self.is_running():
                 started = time.perf_counter()
                 if not self.is_recordable():
                     time.sleep(0.05)
                     continue
+                if not mag_checked:
+                    mag_checked = True
+                    if not mag.open():
+                        print("[filter] Magnification 不可用，回退 WGC + PrintWindow", flush=True)
                 try:
                     rc = wt.RECT()
                     if user32.GetWindowRect(self.get_host(), ctypes.byref(rc)) and rc.right > rc.left and rc.bottom > rc.top:
                         rect = (rc.left, rc.top, rc.right, rc.bottom)
-                        w, h = rect[2] - rect[0], rect[3] - rect[1]
-                        back = backs[back_index]
-                        if back is None or (back.w, back.h) != (w, h):
-                            back = _PixelBuffer(w, h)
-                            backs[back_index] = back
-                        if desktop.ensure(w, h):
-                            self._rebuild(back, desktop, rect, printers, screen)
+                        captured = mag.grab(rect) if mag.ok else None
+                        if captured is not None:
+                            back, back_rect = captured
                             with self._lock:
-                                self._front, self._front_rect = back, rect
-                            back_index = 1 - back_index
+                                self._front, self._front_rect = back, back_rect
                             if not announced:
                                 announced = True
-                                print("[filter] WGC + PrintWindow 后台重建已启用", flush=True)
+                                print("[filter] Magnification DWM 背景重建已启用", flush=True)
+                        elif not mag.ok:
+                            announced = False
+                            w, h = rect[2] - rect[0], rect[3] - rect[1]
+                            back = backs[back_index]
+                            if back is None or (back.w, back.h) != (w, h):
+                                back = _PixelBuffer(w, h)
+                                backs[back_index] = back
+                            if desktop.ensure(w, h):
+                                self._rebuild(back, desktop, rect, printers, screen)
+                                with self._lock:
+                                    self._front, self._front_rect = back, rect
+                                back_index = 1 - back_index
+                                if not announced:
+                                    announced = True
+                                    print("[filter] WGC + PrintWindow 后台重建已启用", flush=True)
                 # noinspection PyBroadException
                 except Exception as e:
                     print(f"[filter] 后台重建异常: {type(e).__name__}: {e}", flush=True)
@@ -603,6 +825,7 @@ class AsyncWindowFilter:
                 fps = max(5, int(CFG.get("filter_fps", 30))) if self.fast else 4
                 time.sleep(max(0.001, 1.0 / fps - (time.perf_counter() - started)))
         finally:
+            mag.close()
             desktop.close()
             for item in printers.values():
                 item.close()
@@ -627,7 +850,10 @@ class AsyncWindowFilter:
         def collect(window_hwnd, _):
             if (window_hwnd != host and window_hwnd != shell
                     and user32.IsWindowVisible(window_hwnd)
-                    and not user32.IsIconic(window_hwnd)):
+                    and not user32.IsIconic(window_hwnd)
+                    and not _is_cloaked_window(window_hwnd)
+                    and not _is_non_rendering_system_overlay(window_hwnd)
+                    and not _is_lens_render_window(window_hwnd, rect)):
                 rc = wt.RECT()
                 if user32.GetWindowRect(window_hwnd, ctypes.byref(rc)) and not (
                         rc.right <= left or rc.left >= right or
@@ -650,17 +876,18 @@ class AsyncWindowFilter:
         printer = printers.get(hwnd)
         if printer is None:
             printer = printers[hwnd] = _PrintWindowCtx(screen)
-        rc = printer.render(hwnd)
-        if rc is None:
+        rendered = printer.render(hwnd)
+        if rendered is None:
             return
-        left = max(rect[0], rc.left); top = max(rect[1], rc.top)
-        right = min(rect[2], rc.right); bottom = min(rect[3], rc.bottom)
+        visible_rect, source_rect = rendered
+        left = max(rect[0], visible_rect.left); top = max(rect[1], visible_rect.top)
+        right = min(rect[2], visible_rect.right); bottom = min(rect[3], visible_rect.bottom)
         if left < right and top < bottom:
             source = printer.read()
             row_bytes = (right - left) * 4
             target_left = left - rect[0]
-            source_left = left - rc.left
-            source_top = top - rc.top
+            source_left = left - source_rect.left
+            source_top = top - source_rect.top
             for dy in range(top - rect[1], bottom - rect[1]):
                 ti = (dy * target.w + target_left) * 4
                 si = ((source_top + dy - top + rect[1]) * source.w + source_left) * 4
@@ -900,6 +1127,10 @@ class CursorCtx:
                         for y in range(h - 1, -1, -1))
         return self._mask_bits(rows, w, h, stride, _BIT_ZERO)
 
+    def _restore_animation_state(self, cursor, started):
+        self._animation_cursor = cursor
+        self._animation_started = started
+
     def preload_system_cursors(self, on_cached=None):
         """缓存所有标准角色；提供回调时先透明化，再从独立文件句柄补全动画。"""
         active_cursor = self._animation_cursor
@@ -913,37 +1144,37 @@ class CursorCtx:
             ci = CURSORINFO()
             ci.cbSize = ctypes.sizeof(CURSORINFO)
             if user32.GetCursorInfo(ctypes.byref(ci)):
-                cursors.sort(key=lambda item: item[1] != ci.hCursor)
+                cursors.sort(key=lambda cursor: cursor[1] != ci.hCursor)
         deferred = []
-        try:
+        success = True
+        with ExitStack() as cleanup:
+            cleanup.callback(self._restore_animation_state, active_cursor, animation_started)
             for cursor_id, hcursor in cursors:
                 source = None
                 if on_cached is not None:
-                    item = self._load_static_sprite(hcursor)
-                    if item is not None:
-                        source = _load_system_cursor_file(cursor_id, item[5], item[6])
+                    sprite = self._load_static_sprite(hcursor)
+                    if sprite is not None:
+                        source = _load_system_cursor_file(cursor_id, sprite[5], sprite[6])
                 if source is None:
                     self._sprite(hcursor)
                 else:
-                    source_item = self._load_static_sprite(source)
-                    if source_item is not None:
-                        self._store_sprite(hcursor, source_item)
+                    source_sprite = self._load_static_sprite(source)
+                    if source_sprite is not None:
+                        self._store_sprite(hcursor, source_sprite)
                         self._sprites.pop(source, None)
                         self._mono.pop(hcursor, None)
                         source_mono = self._mono.pop(source, None)
                         if source_mono is not None:
                             self._mono[hcursor] = source_mono
                     deferred.append((hcursor, source))
+                    cleanup.callback(user32.DestroyCursor, source)
                 if on_cached is not None and not on_cached(cursor_id):
-                    return False
-            for hcursor, source in deferred:
-                self._animations[hcursor] = self._load_animation(source)
-        finally:
-            self._animation_cursor = active_cursor
-            self._animation_started = animation_started
-            for _, source in deferred:
-                user32.DestroyCursor(source)
-        return True
+                    success = False
+                    break
+            if success:
+                for hcursor, source in deferred:
+                    self._animations[hcursor] = self._load_animation(source)
+        return success
 
     def poll_scheme(self, interval=0.25):
         now = time.perf_counter()
@@ -1587,24 +1818,36 @@ def clamp(v, lo, hi):
     return lo if v < lo else hi if v > hi else v
 
 
-def point_in_lens(x, y, rect, diameter):
-    """系统指针隐藏和恢复共用的可见圆命中测试，不使用宿主透明方窗。"""
+def lens_dimensions(diameter, shape="circle"):
+    """返回可见区域的物理像素尺寸；矩形以 width 为尺寸参数并固定为 16:9。"""
+    d = clamp(int(diameter), DMIN, DMAX)
+    if shape == "rectangle":
+        return d, max(1, round(d * 9 / 16))
+    return d, d
+
+
+def point_in_lens(x, y, rect, diameter, shape="circle"):
+    """系统指针隐藏和恢复共用的可见区域命中测试，不使用宿主透明方窗。"""
     cx = (rect.left + rect.right) / 2
     cy = (rect.top + rect.bottom) / 2
-    radius = diameter / 2
+    width, height = lens_dimensions(diameter, shape)
+    if shape == "rectangle":
+        return abs(x - cx) <= width / 2 and abs(y - cy) <= height / 2
+    radius = width / 2
     return (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2
 
 
-def lens_window_drag_limits(vx, vy, vw, vh, diameter):
+def lens_window_drag_limits(vx, vy, vw, vh, diameter, shape="circle"):
     """返回宿主窗口可拖到的 (min_x, min_y, max_x, max_y)。
 
-    transform 以窗口中心缩放，可见圆四周的透明边距为 (DMAX-d)/2。
-    钳制可见圆而不是整个固定宿主窗口，透明区仍能探出屏幕。
+    transform 以窗口中心缩放，可见区域四周留有透明边距。
+    钳制可见区域而不是整个固定宿主窗口，透明区仍能探出屏幕。
     """
-    d = clamp(int(diameter), DMIN, DMAX)
-    margin = (DMAX - d) // 2
-    return (vx - margin, vy - margin,
-            vx + vw - DMAX + margin, vy + vh - DMAX + margin)
+    width, height = lens_dimensions(diameter, shape)
+    margin_x = (DMAX - width) // 2
+    margin_y = (DMAX - height) // 2
+    return (vx - margin_x, vy - margin_y,
+            vx + vw - DMAX + margin_x, vy + vh - DMAX + margin_y)
 
 
 def is_running_as_admin():
@@ -2352,12 +2595,16 @@ try { window.glz_status(GLZ.ok ? 1 : 0); } catch (e) {}
 
 # ------------------------- 页面 -------------------------
 def page_html(cfg):
+    shape_height = "56.25%" if cfg.get("shape") == "rectangle" else "100%"
+    shape_radius = "0" if cfg.get("shape") == "rectangle" else "50%"
     return """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 html, body {{ margin:0; width:100%; height:100%; background:transparent; overflow:hidden; }}
-#lens {{ width:100%; height:100%; border-radius:50%; overflow:hidden; position:relative;
+body {{ position:relative; }}
+#lens {{ width:100%; height:{shape_height}; border-radius:{shape_radius}; overflow:hidden;
+         position:absolute; left:0; top:0; bottom:0; margin:auto 0;
          box-sizing:border-box; cursor:default; transform-origin:center center;
-         transform:scale({scale});   /* 首屏就应用 CFG 直径，不能等第一次滚轮才初始化 */
-         border:{bw}px {bs} {bc}; }}   /* resize 走 transform 缩放（见 resize_lens），几何不动无双圈闪现 */
+         transform:scale({scale});   /* 首屏就应用 CFG 尺寸，不能等第一次滚轮才初始化 */
+         border:{bw}px {bs} {bc}; }}   /* resize 走 transform 缩放（见 resize_lens），几何不动无残影 */
 #view {{ position:absolute; inset:0; width:100%; height:100%; }}
 </style></head><body>
 <div id="lens"><canvas id="view" width="{d}" height="{d}"></canvas></div>
@@ -2375,14 +2622,20 @@ const src = document.createElement('canvas');   // 原始尺寸离屏画布
 const srcCtx = src.getContext('2d');
 const ctx = document.getElementById('view').getContext('2d');
 let lastId = 0;
-function setScale(s) {{                 // 滚轮调直径=缩放整个镜头（内容+边框一体），
+function setScale(s) {{                 // 滚轮缩放整个镜头（内容+边框一体），矩形始终保持 16:9
   document.getElementById('lens').style.transform = 'scale(' + s + ')';
+}}
+function setShape(shape) {{
+  const lens = document.getElementById('lens');
+  const rectangle = shape === 'rectangle';
+  lens.style.height = rectangle ? '56.25%' : '100%';
+  lens.style.borderRadius = rectangle ? '0' : '50%';
 }}
 {glz_js}
 {nis_js}
 let markerMode = '{marker}';   // cross=红十；cursor/none=抓图帧中的真实光标
 function setMarker(m) {{ markerMode = m; drawSrc(src); }}
-function circleCenter() {{            // 可见圆（lens 元素）的真实屏幕中心，反算回 canvas 坐标。
+function lensCenter() {{              // 可见区域（lens 元素）的真实屏幕中心，反算回 canvas 坐标。
   // 不用 D/2：transform 缩放下 origin/视口的解析在个别环境有偏差，按包围盒算是几何真值。
   const lc = document.getElementById('lens').getBoundingClientRect();
   const cc = ctx.canvas.getBoundingClientRect();
@@ -2393,7 +2646,7 @@ function circleCenter() {{            // 可见圆（lens 元素）的真实屏�
 }}
 function drawMarker() {{
   if (markerMode !== 'cross') return;
-  const c = circleCenter();
+  const c = lensCenter();
   ctx.strokeStyle = 'rgba(255,59,48,0.9)'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(c.x-10, c.y); ctx.lineTo(c.x+10, c.y);
   ctx.moveTo(c.x, c.y-10); ctx.lineTo(c.x, c.y+10); ctx.stroke();
@@ -2468,7 +2721,7 @@ function setBorder(w, style, color) {{
   document.getElementById('lens').style.border =
     w > 0 ? w + 'px ' + style + ' ' + color : 'none';
 }}
-// ---- Alt 交互：滚轮调窗口直径（150~600），右键上下拖调放大倍数（1.0x~3.0x）----
+// ---- Alt 交互：滚轮调可见区域尺寸（150~600），右键上下拖调放大倍数（1.0x~3.0x）----
 (function() {{
   const lens = document.getElementById('lens');
   lens.addEventListener('wheel', function(e) {{
@@ -2515,6 +2768,7 @@ function setBorder(w, style, color) {{
   lens.addEventListener('contextmenu', function(e) {{ if (e.altKey) e.preventDefault(); }});
 }})();
 </script></body></html>""".format(d=DMAX, bw=cfg["border_width"], marker=cfg["marker"],
+                                   shape_height=shape_height, shape_radius=shape_radius,
                                    scale=cfg["diameter"] / DMAX,
                                    bs=cfg["border_style"], bc=cfg["border_color"],
                                    gl_vs=json.dumps(GL_VS_GLSL),
@@ -2541,6 +2795,8 @@ def main():
     manual_hidden = False          # 非 PPT 全屏下用户按快捷键隐藏
     manual_wake = False            # PPT 全屏下用户按快捷键唤醒
     click_through = True
+    render_click_through_hwnds = set()
+    last_render_click_through_sync = 0.0
     frame_id = 0
     inflight = 0
     lock = threading.Lock()
@@ -2574,16 +2830,20 @@ def main():
 
     def hide_system_cursor(hide, scheme_changed=False):
         nonlocal system_cursor_hidden, transparent_cursor, system_cursor_error_reported
+
+        def replace_cursor(system_cursor_id):
+            transparent_copy = user32.CopyIcon(transparent_cursor)
+            return bool(transparent_copy and user32.SetSystemCursor(
+                transparent_copy, system_cursor_id))
+
         if hide and system_cursor_hidden and not scheme_changed:
             # 控制面板可能先重载旧方案，注册表签名尚未变化；当前角色每轮重断言透明。
             ci = CURSORINFO()
             ci.cbSize = ctypes.sizeof(CURSORINFO)
             if user32.GetCursorInfo(ctypes.byref(ci)):
-                for cursor_id in SYSTEM_CURSOR_IDS:
-                    if user32.LoadCursorW(None, wt.LPCWSTR(cursor_id)) == ci.hCursor:
-                        copy = user32.CopyIcon(transparent_cursor)
-                        if copy:
-                            user32.SetSystemCursor(copy, cursor_id)
+                for role_id in SYSTEM_CURSOR_IDS:
+                    if user32.LoadCursorW(None, wt.LPCWSTR(role_id)) == ci.hCursor:
+                        replace_cursor(role_id)
                         break
             return
         if hide == system_cursor_hidden and not (hide and scheme_changed):
@@ -2599,18 +2859,10 @@ def main():
                 transparent_cursor = user32.CreateCursor(
                     None, 0, 0, 32, 32, ctypes.byref(and_bits), ctypes.byref(xor_bits))
             if transparent_cursor:
-                def replace_cursor(cursor_id):
-                    copy = user32.CopyIcon(transparent_cursor)
-                    return bool(copy and user32.SetSystemCursor(copy, cursor_id))
-
                 if scheme_changed:
                     replaced = cursor_ctx.reload_system_cursors(replace_cursor)
                 else:
-                    replaced = True
-                    for cursor_id in SYSTEM_CURSOR_IDS:
-                        if not replace_cursor(cursor_id):
-                            replaced = False
-                            break
+                    replaced = all(replace_cursor(role_id) for role_id in SYSTEM_CURSOR_IDS)
                 if replaced:
                     system_cursor_hidden = True
                     system_cursor_error_reported = False
@@ -2676,21 +2928,47 @@ def main():
         user32.SetWindowPos(get_host(), None, x, y, d, d, SWP_NOZORDER | SWP_NOACTIVATE)
 
     def apply_click_through(on):
-        nonlocal click_through
-        if on != click_through:
+        nonlocal click_through, last_render_click_through_sync
+        changed = on != click_through
+        if changed:
             click_through = on
             win.set_click_through(on)
+        now = time.perf_counter()
+        if not changed and now - last_render_click_through_sync < 0.25:
+            return
+        last_render_click_through_sync = now
+        # WebView 是独立顶层窗口，不继承宿主的 WS_EX_TRANSPARENT；两层必须同步。
+        rc = wt.RECT()
+        if user32.GetWindowRect(get_host(), ctypes.byref(rc)):
+            rect = (rc.left, rc.top, rc.right, rc.bottom)
+            discovered = set(_lens_exclusion_list(get_host(), rect))
+            discovered.discard(get_host())
+            render_click_through_hwnds.update(discovered)
+        for hwnd in tuple(render_click_through_hwnds):
+            try:
+                set_native_click_through(hwnd, on)
+            except _NATIVE_ERRORS:
+                render_click_through_hwnds.discard(hwnd)
 
     def resize_lens(d):
-        # 直径改 CSS transform 缩放：窗口几何（SetWindowPos）完全不动——分层窗口
-        # 画面滞后几何一帧是残影/双圈闪现的根源，几何不动则滞后无从谈起。
-        # 内容净放大倍数=zoom，与直径无关。lens 元素物理尺寸恒为 DMAX*s
+        # 尺寸改 CSS transform 缩放：窗口几何（SetWindowPos）完全不动——分层窗口
+        # 画面滞后几何一帧是残影的根源，几何不动则滞后无从谈起。
+        # 内容净放大倍数=zoom，与镜头尺寸无关。lens 元素物理宽度恒为 DMAX*s
         # （WebView2 做不做 DPI 补偿都成立：补偿时 CSS=DMAX/dsf 再乘 dsf 还原），故 s=d/DMAX。
         d = clamp(int(d), DMIN, DMAX)    # 统一钳制：滚轮和托盘都走这里
         CFG["diameter"] = d
         def _do():
             call_js(view, "setScale", d / DMAX)
             frame_evt.set()                    # 立即补一帧，低频态下不留空窗
+        view.dispatch(_do)
+
+    def set_lens_shape(shape):
+        if shape not in ("circle", "rectangle"):
+            return
+        CFG["shape"] = shape
+        def _do():
+            call_js(view, "setShape", shape)
+            frame_evt.set()
         view.dispatch(_do)
 
     def clamp_zoom(z):
@@ -2729,13 +3007,13 @@ def main():
         drag_off[1] = int(sy * dsf) - rect.top
 
     def drag_to(sx, sy):
-        # 自实现拖动：不做系统那套顶边回弹/吸附；只保证当前可见圆不离开虚拟屏。
+        # 自实现拖动：不做系统那套顶边回弹/吸附；只保证当前可见区域不离开虚拟屏。
         virtual_x, virtual_y = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
         virtual_w, virtual_h = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
         window_x = int(sx * dsf) - drag_off[0]
         window_y = int(sy * dsf) - drag_off[1]
         limit_left, limit_top, limit_right, limit_bottom = lens_window_drag_limits(
-            virtual_x, virtual_y, virtual_w, virtual_h, CFG["diameter"]
+            virtual_x, virtual_y, virtual_w, virtual_h, CFG["diameter"], CFG["shape"]
         )
         window_x = clamp(window_x, limit_left, limit_right)
         window_y = clamp(window_y, limit_top, limit_bottom)
@@ -2773,12 +3051,15 @@ def main():
 
                   d = CFG["diameter"]
                   z = max(1.0, float(CFG["zoom"]))
-                  w = h = max(8, int(d / z))
+                  lens_w, lens_h = lens_dimensions(d, CFG["shape"])
+                  w = max(8, int(lens_w / z))
+                  h = max(8, int(lens_h / z))
                   cur = wt.POINT()
                   user32.GetCursorPos(ctypes.byref(cur))
                   lr = wt.RECT()
                   user32.GetWindowRect(get_host(), ctypes.byref(lr))
-                  inside_lens = point_in_lens(cur.x, cur.y, lr, CFG["diameter"])
+                  inside_lens = point_in_lens(
+                      cur.x, cur.y, lr, CFG["diameter"], CFG["shape"])
                   should_hide = (CFG["hide_system_cursor"] and inside_lens and
                                  (CFG["show_cursor"] or CFG["marker"] == "cross"))
                   scheme_changed = cursor_ctx.poll_scheme(0.01 if system_cursor_hidden else 0.25)
@@ -2799,8 +3080,8 @@ def main():
                   is_high = was_high or moved or cursor_animated
                   need = (is_high or now - last_grab >= CFG["low_interval"]
                           or frame_evt.is_set())
-                  # 录屏可见模式保持 WDA_NONE；重叠截区用 PrintWindow 按 Z 序
-                  # 实时重建镜头下方的桌面与其他窗口，不读取旧帧、不切换采集属性。
+                  # 录屏可见模式保持 WDA_NONE；重叠截区使用排除镜头后的 DWM 背景，
+                  # Magnification 不可用时回退 PrintWindow，不切换采集属性。
                   recordable = not wda_state[0]
                   overlap = False
                   if recordable:
@@ -3007,6 +3288,10 @@ def main():
             resize_lens(CFG["diameter"] + 50)
         elif cmd == ID_TRAY_DOUT:
             resize_lens(CFG["diameter"] - 50)
+        elif cmd == ID_TRAY_SHAPE:
+            shape = "rectangle" if CFG["shape"] == "circle" else "circle"
+            set_lens_shape(shape)
+            print(f"[shape] {shape}", flush=True)
         elif cmd == ID_TRAY_ENC:
             CFG["encode"] = "raw" if CFG["encode"] == "deflate" else "deflate"
             print(f"[encode] mode={CFG['encode']}", flush=True)
@@ -3074,6 +3359,10 @@ def main():
         tray = None
         try:
             def build_extra_menu(menu):
+                shape_names = {"circle": "圆形", "rectangle": "16:9 矩形"}
+                user32.AppendMenuW(menu, 0x0000, ID_TRAY_SHAPE,
+                                   "放大器形状：" + shape_names.get(CFG["shape"], "圆形")
+                                   + "（点击切换）")
                 flag = 0x0008 if CFG["encode"] == "deflate" else 0x0000   # MF_CHECKED
                 label = "deflate 压缩"
                 if CFG["encode"] == "auto":
@@ -3093,7 +3382,7 @@ def main():
                 user32.AppendMenuW(menu, flag, ID_TRAY_CURSOR, "显示居中鼠标指针")
                 flag = 0x0008 if CFG["hide_system_cursor"] else 0x0000
                 user32.AppendMenuW(menu, flag, ID_TRAY_HIDE_CURSOR,
-                                   "进入圆形区域时隐藏系统真实指针")
+                                   "进入放大镜区域时隐藏系统真实指针")
                 flag = 0x0008 if wda_state[0] else 0x0000
                 user32.AppendMenuW(menu, flag, ID_TRAY_EXCLUDE,
                                    "对录屏软件隐身（EV/OBS 拍不到放大镜）")
@@ -3168,8 +3457,8 @@ def main():
     vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
     vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
     min_x, min_y, max_x, max_y = lens_window_drag_limits(
-        vx, vy, vw, vh, CFG["diameter"])
-    # 鼠标靠近右/下边缘启动时，默认 +40 会把整个可见圆推出屏幕。
+        vx, vy, vw, vh, CFG["diameter"], CFG["shape"])
+    # 鼠标靠近右/下边缘启动时，默认 +40 会把整个可见区域推出屏幕。
     start_x = clamp(pt.x + 40, min_x, max_x)
     start_y = clamp(pt.y + 40, min_y, max_y)
     set_lens_pos_size(start_x, start_y, DMAX)
