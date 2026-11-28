@@ -14,7 +14,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.28.0"
+__version__ = "0.28.1"
 
 import base64
 import ctypes
@@ -50,13 +50,6 @@ user32.LoadCursorW.restype = wt.HANDLE
 user32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT,
                               ctypes.c_int, ctypes.c_int, wt.UINT]
 user32.LoadImageW.restype = wt.HANDLE
-user32.CreateCursor.argtypes = [wt.HINSTANCE, ctypes.c_int, ctypes.c_int,
-                                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-user32.CreateCursor.restype = wt.HANDLE
-user32.CopyIcon.argtypes = [wt.HANDLE]
-user32.CopyIcon.restype = wt.HANDLE
-user32.SetSystemCursor.argtypes = [wt.HANDLE, wt.DWORD]
-user32.SetSystemCursor.restype = wt.BOOL
 user32.DestroyCursor.argtypes = [wt.HANDLE]
 user32.DestroyCursor.restype = wt.BOOL
 user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
@@ -198,6 +191,11 @@ user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
 user32.UnregisterHotKey.restype = wt.BOOL
 user32.SetWindowsHookExW.restype = wt.HHOOK
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, wt.HINSTANCE, wt.DWORD]
+user32.SetWinEventHook.argtypes = [wt.UINT, wt.UINT, wt.HMODULE, ctypes.c_void_p,
+                                   wt.DWORD, wt.DWORD, wt.DWORD]
+user32.SetWinEventHook.restype = wt.HANDLE
+user32.UnhookWinEvent.argtypes = [wt.HANDLE]
+user32.UnhookWinEvent.restype = wt.BOOL
 user32.CallNextHookEx.restype = ctypes.c_ssize_t
 user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
 user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
@@ -380,6 +378,8 @@ _mag.MagInitialize.argtypes = []
 _mag.MagInitialize.restype = wt.BOOL
 _mag.MagUninitialize.argtypes = []
 _mag.MagUninitialize.restype = wt.BOOL
+_mag.MagShowSystemCursor.argtypes = [wt.BOOL]
+_mag.MagShowSystemCursor.restype = wt.BOOL
 _mag.MagSetWindowSource.argtypes = [wt.HWND, wt.RECT]
 _mag.MagSetWindowSource.restype = wt.BOOL
 _mag.MagSetWindowTransform.argtypes = [wt.HWND, ctypes.POINTER(MAGTRANSFORM)]
@@ -618,6 +618,33 @@ def _is_cloaked_window(hwnd):
     return hr >= 0 and cloaked.value != 0
 
 
+def _is_tooltip_window(hwnd):
+    class_name = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    return class_name.value in ("tooltips_class32", "MicrosoftWindowsTooltip")
+
+
+def _tooltip_overlaps_window(hwnd):
+    rect = wt.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    overlapping = False
+    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def collect(tooltip, _):
+        nonlocal overlapping
+        if user32.IsWindowVisible(tooltip) and _is_tooltip_window(tooltip):
+            tip_rect = wt.RECT()
+            if user32.GetWindowRect(tooltip, ctypes.byref(tip_rect)) and not (
+                    tip_rect.right <= rect.left or tip_rect.left >= rect.right or
+                    tip_rect.bottom <= rect.top or tip_rect.top >= rect.bottom):
+                overlapping = True
+                return False
+        return True
+    cb = callback_type(collect)
+    user32.EnumWindows(cb, 0)
+    return overlapping
+
+
 def _is_lens_render_window(hwnd, rect):
     """pyminiwebview 的顶层 WebView 与宿主同矩形，但不是 get_host() 返回的 HWND。"""
     class_name = (wt.WCHAR * 256)()
@@ -651,7 +678,6 @@ class _MagnificationCapture:
         self.get_host = get_host
         self.ok = False
         self.host = self.mag = None
-        self._initialized = False
         self._callback = _MAG_CALLBACK(self._on_frame)
         self._lock = threading.Lock()
         self._backs: list[_PixelBuffer | None] = [None, None]
@@ -663,9 +689,6 @@ class _MagnificationCapture:
         self._frame_ready = False
 
     def open(self):
-        if not _mag.MagInitialize():
-            return False
-        self._initialized = True
         inst = kernel32.GetModuleHandleW(None)
         ex_style = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
         self.host = user32.CreateWindowExW(
@@ -757,21 +780,34 @@ class _MagnificationCapture:
         if self.host:
             user32.DestroyWindow(self.host)
             self.host = None
-        if self._initialized:
-            _mag.MagUninitialize()
-            self._initialized = False
 
 
 class AsyncWindowFilter:
-    """后台发布 DWM 合成背景；抓帧线程只复制最新完整帧，失败时回退 PrintWindow。"""
-    def __init__(self, get_host, is_running, is_recordable):
+    """后台发布 DWM 合成背景；Magnification 运行时、滤镜和指针切换均由本线程管理。"""
+    def __init__(self, get_host, is_running, is_recordable, cursor_hide_request, cursor_event):
         self.get_host = get_host
         self.is_running = is_running
         self.is_recordable = is_recordable
+        self.cursor_hide_request = cursor_hide_request
+        self.cursor_event = cursor_event
         self.fast = False
         self._lock = threading.Lock()
         self._front = None
         self._front_rect = None
+        self._mag_initialized = False
+        self._cursor_error_reported = False
+
+    def _apply_cursor_visibility(self):
+        if not self.cursor_event.is_set():
+            return
+        self.cursor_event.clear()
+        if not self._mag_initialized:
+            return
+        if _mag.MagShowSystemCursor(not self.cursor_hide_request[0]):
+            self._cursor_error_reported = False
+        elif not self._cursor_error_reported:
+            self._cursor_error_reported = True
+            print("[cursor] Magnification 切换系统指针失败", flush=True)
 
     def run(self):
         screen = user32.GetDC(None)
@@ -782,15 +818,19 @@ class AsyncWindowFilter:
         announced = False
         mag = _MagnificationCapture(self.get_host)
         mag_checked = False
+        self._mag_initialized = bool(_mag.MagInitialize())
+        if not self._mag_initialized:
+            print("[cursor] Magnification 初始化失败，系统指针隐藏不可用", flush=True)
         try:
             while self.is_running():
                 started = time.perf_counter()
+                self._apply_cursor_visibility()
                 if not self.is_recordable():
-                    time.sleep(0.05)
+                    self.cursor_event.wait(0.05)
                     continue
                 if not mag_checked:
                     mag_checked = True
-                    if not mag.open():
+                    if not self._mag_initialized or not mag.open():
                         print("[filter] Magnification 不可用，回退 WGC + PrintWindow", flush=True)
                 try:
                     rc = wt.RECT()
@@ -822,15 +862,20 @@ class AsyncWindowFilter:
                 # noinspection PyBroadException
                 except Exception as e:
                     print(f"[filter] 后台重建异常: {type(e).__name__}: {e}", flush=True)
-                    time.sleep(0.2)
+                    self.cursor_event.wait(0.2)
                 fps = max(5, int(CFG.get("filter_fps", 30))) if self.fast else 4
-                time.sleep(max(0.001, 1.0 / fps - (time.perf_counter() - started)))
+                self.cursor_event.wait(max(0.001, 1.0 / fps - (time.perf_counter() - started)))
         finally:
+            if self._mag_initialized:
+                _mag.MagShowSystemCursor(True)
             mag.close()
             desktop.close()
             for item in printers.values():
                 item.close()
             user32.ReleaseDC(None, screen)
+            if self._mag_initialized:
+                _mag.MagUninitialize()
+                self._mag_initialized = False
 
     def _rebuild(self, target, desktop, rect, printers, screen):
         left, top, right, bottom = rect
@@ -2827,8 +2872,8 @@ def main():
     hot_blocks = {}            # 变化热度 {块索引: 热度}：热区多投采样点，冷却衰减
     hot_grid = [0]             # 上次哨兵 grid（块布局变则热度表失效）
     system_cursor_hidden = False
-    transparent_cursor = None
-    system_cursor_error_reported = False
+    cursor_hide_request = [False]
+    cursor_event = threading.Event()
     renderer_available = {"gllanczos": False, "nis": False}
     renderer_reported = set()
 
@@ -2845,58 +2890,23 @@ def main():
             frame_evt.set()
             print(f"[scale] 自动选择 {CFG['scale']}", flush=True)
 
-    def hide_system_cursor(hide, scheme_changed=False):
-        nonlocal system_cursor_hidden, transparent_cursor, system_cursor_error_reported
-
-        def replace_cursor(system_cursor_id):
-            transparent_copy = user32.CopyIcon(transparent_cursor)
-            return bool(transparent_copy and user32.SetSystemCursor(
-                transparent_copy, system_cursor_id))
-
-        if hide and system_cursor_hidden and not scheme_changed:
-            # 控制面板可能先重载旧方案，注册表签名尚未变化；当前角色每轮重断言透明。
-            ci = CURSORINFO()
-            ci.cbSize = ctypes.sizeof(CURSORINFO)
-            if user32.GetCursorInfo(ctypes.byref(ci)):
-                for role_id in SYSTEM_CURSOR_IDS:
-                    if user32.LoadCursorW(None, wt.LPCWSTR(role_id)) == ci.hCursor:
-                        replace_cursor(role_id)
-                        break
-            return
-        if hide == system_cursor_hidden and not (hide and scheme_changed):
-            return
+    def hide_system_cursor(hide):
+        """请求滤镜线程切换指针；恢复时立即重载用户方案并刷新当前位置。"""
+        nonlocal system_cursor_hidden
+        cursor_hide_request[0] = bool(hide)
+        cursor_event.set()
         if hide:
-            if scheme_changed:
-                system_cursor_hidden = False
-            else:
-                cursor_ctx.preload_system_cursors()
-            if transparent_cursor is None:
-                and_bits = (wt.BYTE * 128)(*([0xFF] * 128))
-                xor_bits = (wt.BYTE * 128)()
-                transparent_cursor = user32.CreateCursor(
-                    None, 0, 0, 32, 32, ctypes.byref(and_bits), ctypes.byref(xor_bits))
-            if transparent_cursor:
-                if scheme_changed:
-                    replaced = cursor_ctx.reload_system_cursors(replace_cursor)
-                else:
-                    replaced = all(replace_cursor(role_id) for role_id in SYSTEM_CURSOR_IDS)
-                if replaced:
-                    system_cursor_hidden = True
-                    system_cursor_error_reported = False
-                    print("[cursor] 系统真实指针=隐藏", flush=True)
-                    return
-            user32.SystemParametersInfoW(0x0057, 0, None, 0)
-            if not system_cursor_error_reported:
-                system_cursor_error_reported = True
-                print("[cursor] 透明系统光标创建失败", flush=True)
+            if not system_cursor_hidden:
+                print("[cursor] 系统真实指针=隐藏", flush=True)
+            system_cursor_hidden = True
             return
-        if user32.SystemParametersInfoW(0x0057, 0, None, 0):
+        if system_cursor_hidden:
+            user32.SystemParametersInfoW(0x0057, 0, None, 0)   # SPI_SETCURSORS
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetCursorPos(pt.x, pt.y)
             system_cursor_hidden = False
-            system_cursor_error_reported = False
             print("[cursor] 系统真实指针=显示", flush=True)
-        elif not system_cursor_error_reported:
-            system_cursor_error_reported = True
-            print("[cursor] 恢复系统光标失败", flush=True)
 
     print(f"livezoom v{__version__}  (Ctrl+Alt+H 显示/隐藏, Ctrl+Alt+M PPT全屏唤醒, "
           f"fps={CFG['fps']})", flush=True)
@@ -2936,7 +2946,8 @@ def main():
         return host_hwnd
 
     window_filter = AsyncWindowFilter(
-        get_host, lambda: running, lambda: visible and not wda_state[0])
+        get_host, lambda: running, lambda: visible and not wda_state[0],
+        cursor_hide_request, cursor_event)
 
     def set_lens_visible(on):
         user32.ShowWindow(get_host(), 4 if on else 0)   # SW_SHOWNOACTIVATE / SW_HIDE
@@ -3098,8 +3109,8 @@ def main():
                       cur.x, cur.y, lr, CFG["diameter"], CFG["shape"], CFG.get("rect_height"))
                   should_hide = (CFG["hide_system_cursor"] and inside_lens and
                                  (CFG["show_cursor"] or CFG["marker"] == "cross"))
-                  scheme_changed = cursor_ctx.poll_scheme(0.01 if system_cursor_hidden else 0.25)
-                  hide_system_cursor(should_hide, scheme_changed)
+                  cursor_ctx.poll_scheme(0.01 if system_cursor_hidden else 0.25)
+                  hide_system_cursor(should_hide)
                   virtual_x, virtual_y = (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77))
                   virtual_w, virtual_h = (user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))
                   x = clamp(cur.x - w // 2, virtual_x, virtual_x + virtual_w - w)
@@ -3347,8 +3358,6 @@ def main():
             print(f"[cursor] show={CFG['show_cursor']}", flush=True)
         elif cmd == ID_TRAY_HIDE_CURSOR:
             CFG["hide_system_cursor"] = not CFG["hide_system_cursor"]
-            if not CFG["hide_system_cursor"]:
-                hide_system_cursor(False)
             print(f"[cursor] hide-system={CFG['hide_system_cursor']}", flush=True)
         elif cmd == ID_TRAY_EXCLUDE:
             # 只在用户切换选项时改变 WDA；录屏可见期间由背景过滤承担自捕获防护。
@@ -3453,6 +3462,17 @@ def main():
                 print("[hotkey] LL 钩子已安装（含拖动键即时穿透切换）", flush=True)
             else:
                 print("[hotkey] LL 钩子安装失败，已注册热键与托盘仍可用", flush=True)
+        # 提示创建后立即把镜头盖回上方；不等 state_loop 的 0.3s 周期检查。
+        event_cb_type = ctypes.WINFUNCTYPE(
+            None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long, wt.DWORD, wt.DWORD)
+        def on_tooltip_show(_hook, _event, hwnd, _object, _child, _thread, _time):
+            if (visible and _is_tooltip_window(hwnd)
+                    and _tooltip_overlaps_window(get_host())):
+                user32.SetWindowPos(get_host(), -1, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        tooltip_event_cb = event_cb_type(on_tooltip_show)
+        tooltip_event_hook = user32.SetWinEventHook(
+            0x8002, 0x8002, None, ctypes.cast(tooltip_event_cb, ctypes.c_void_p), 0, 0, 0)
         msg = wt.MSG()
         try:
             while True:
@@ -3468,6 +3488,8 @@ def main():
                 user32.TranslateMessage(ctypes.byref(msg))  # 托盘窗口消息需要分发
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            if tooltip_event_hook:
+                user32.UnhookWinEvent(tooltip_event_hook)
             for vk, hotkey_id in ((VK_H, HOTKEY_TOGGLE), (VK_M, HOTKEY_WAKE)):
                 if registered[vk]:
                     user32.UnregisterHotKey(None, hotkey_id)
@@ -3523,8 +3545,6 @@ def main():
         for _t in threads:
             _t.join(timeout=2.0)   # 隐藏期单轮 sleep 可达 low_interval，超时留余量
         hide_system_cursor(False)
-        if transparent_cursor:
-            user32.DestroyCursor(transparent_cursor)
         cursor_ctx.close()
         wgc.close()
         kernel32.SetConsoleCtrlHandler(ctypes.cast(_ctrl_cb, ctypes.c_void_p), False)

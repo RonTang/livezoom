@@ -120,6 +120,7 @@ LiveZoom 使用两套互补的检测机制：
 - 自有 WGC WinRT ABI、D3D11 纹理读回和双缓冲发布。
 - 固定 `bytearray`、`memoryview` 和 C 层按行复制，不需要 NumPy。
 - 使用 `DrawIconEx` 的动画帧序号枚举并缓存真实彩色动画光标，以 20 FPS 播放；静态光标继续使用掩码/Alpha 合成，控制面板更换指针后自动刷新缓存。
+- 通过 `MagShowSystemCursor` 隐藏未放大的系统指针，不修改用户的系统光标配置。
 - 通过 `IGraphicsCaptureSession3.IsBorderRequired` 设置并读回屏幕采集黄边状态。
 - WebView2 Canvas 整帧覆盖，避免旧光标像素参与混合。
 - 录屏重叠区域优先使用 Magnification 双窗口过滤获取 DWM 合成背景，`PrintWindow` 按窗口顺序重建作为回退。
@@ -157,6 +158,7 @@ Use `Ctrl+Alt+H` to toggle visibility and `Ctrl+Alt+M` to wake the lens during a
 ## 更新日志
 
 ```text
+0.28.1 修复 Windows 11 关闭按钮工具提示闪烁：系统真实指针隐藏改用 MagShowSystemCursor，不再替换透明光标；WinEvent 在提示出现时立即恢复镜头 Z 序，避免正常提示与放大提示长期并存；Magnification 初始化、滤镜与指针切换统一由后台线程管理，移出时通过 SPI_SETCURSORS 重载并刷新指针，保留录屏可见模式兼容
 0.28.0 Alt+滚轮改为调整放大倍数；Alt+右键拖动改为调整圆形大小或矩形独立宽高；矩形默认 16:9，自定义高度同步适配采集、拖动边界和系统指针隐藏；进入放大区域隐藏系统真实指针改为默认开启
 0.27.6 修复透明外区域单击可穿透但桌面双击偶发被截获：将 WS_EX_TRANSPARENT 同步到独立 WebView 顶层窗口，不再依赖透明像素命中；Alt 交互时两层同步恢复输入
 0.27.5 录屏可见模式优先改用 Magnification DWM 合成背景：同时过滤宿主与 WebView，保留窗口圆角、DWM 边线及提示窗透明区域，避免 PrintWindow 黑角和透明像素误判；API 不可用时保留 PrintWindow 回退
