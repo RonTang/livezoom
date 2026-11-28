@@ -1,180 +1,33 @@
-# -*- coding: utf-8 -*-
 """
-livezoom.py — 桌面圆形放大镜（基于 pyminiwebview 透明桌宠模式）
+livezoom.py — Windows 桌面圆形放大镜。
 
-需求映射
-- 圆形区域显示鼠标附近的放大内容   : WGC 抓屏 -> base64 -> 页面 Canvas（圆形裁剪）
-- 大小 / 倍数可调                  : CFG["diameter"] / CFG["zoom"]
-- 边框线型 / 颜色 / 无边框可调       : CFG["border_*"]
-- 可拖动位置                        : 按住 Alt 临时取消点击穿透，用 __window_start_move() 拖
-- 放大不影响鼠标操作                 : 默认 set_click_through(True)
-- PPT 全屏自动隐藏 / 快捷键唤醒      : 前台进程检测 + RegisterHotKey 线程
-- 非 PPT 全屏自动显示 / 快捷键隐藏    : 同上
+WGC 采集桌面，WebView2 Canvas 显示放大内容；支持托盘、全局快捷键、
+PPT 全屏联动、录屏可见模式和真实光标动画。
 
-依赖: pyminiwebview >= 0.1.9（透明桌宠模式 + set_click_through）
-运行: python livezoom.py（红果等提权应用抢输入时：python livezoom.py --admin）
-快捷键: Ctrl+Alt+H 显示/隐藏   Ctrl+Alt+M PPT 全屏期间临时唤醒
-版本: 0.9.12 (2026-11-25)
-0.9.15 移除区域增量机制（实测定档：delta 载荷不压缩，比 deflate 后整帧大 ~6 倍，负收益）
-0.9.16 哨兵热度偏置采样：刚变化过的块更可能继续变化（驻留光标闪烁、固定区域视频），热区最多加投 4 采样点、未命中即降温；冷区保留基础采样防饿死
-0.9.17 哨兵分块随放大镜尺寸自适应：目标块边长 sentinel_block_px(默认48px)，grid=clamp(ceil(w/48),2,8)；grid 变化时热度表失效
-0.9.18 修大圆漏检：grid 上限 8→16 且可配（原 cap 使 600 圆块膨胀到 75px、光标命中率掉 9 倍）；新增低频热区全量比对兜底——随机采样喂不饱的小目标（驻留光标闪烁）在低频态 100% 捕获
-0.9.19 采样密度随频率自适应：低频态 sentinel_samples_low(默认12) 加密采样——1Hz 下成本可忽略、换小目标冷启动捕获率；实证 20px 块×15 点可稳捕驻留光标（hot_full 保留为可选热区保险）
-0.9.20 实测校准（哨兵 0.5~10ms、hot_full 4ms，均非瓶颈）确认 CPU 预算充足；低频态定型为 随机采样(冷区)+热区全量比对(热区)，后者兼作 high→low 切换闸门：冷却到期的首个低频 grab 先全量扫热区，脏则续命高频、干净才落地低频
-0.9.21 numpy 向量化全图 diff（预分配 out= 缓冲，~0.19ms/帧，100% 捕获，比纯 Python 随机采样快 50 倍）：哨兵在 numpy 可用时塌缩为单次全图比较+块定位，随机采样/热区全量/闸门体系降级为无 numpy 回退
-0.9.22 无 numpy 回退精简（用户定案）：移除 hot_full_diff 与切换闸门——低频密采样即主力，偶发漏检 0.3s 内被下一拍捕获，接受此妥协；热度逻辑仅服务高频 bonus；numpy 路径全检测不变
-0.9.23 无 numpy 回退加回轻量 high→low 闸门：冷却到期立即强制一次密采样 grab（不等 low_interval 一拍），有变化当场续命；实机分析 capture 23ms 主因=密集哨兵 ~10ms（装 numpy 可消）+ 600² 截区 encode 6ms 为物理成本
-0.9.24 对账定位 capture 23ms 元凶=lanczos_up 每帧重采样(~13ms@300²→600²)；新增无变化帧管线跳过：哨兵证明逐像素相同则 lanczos/encode/发送全省（静止期高频 grab ~30ms→~10ms）
-0.9.25 新增 GL-Lanczos 档（gllanczos）：PIL LANCZOS+USM 管线的 WebGL 逐像素复刻（Lanczos-3 可分离两 pass + σ2 高斯两 pass + USM 合成，5 pass 着色器）——画质等价、像素重活移入浏览器进程，Python 线程周期 28→15ms，零 Pillow 依赖
-0.9.26 修 GL-Lanczos 高倍放大笔画断续：中间纹理 RGBA8 截断 Lanczos 负瓣过冲→全换 RGBA32F（EXT_color_buffer_float，缺失则该档回退 JS 平滑）
-0.9.27 GL-Lanczos 改单趟 2D Lanczos（49tap，数学等价）消除中间纹理链——numpy 仿真证实算法≈PIL，断续疑为多趟 FBO 状态交互；另加 FBO 完整性检查
-0.9.28 真凶定位：0.9.24 跳过优化的「无变化」判定依赖哨兵证明力——无 numpy 时高频仅随机4点，移动内容漏检→整帧误跳→移动发虚/断续（尺寸/倍数越大越明显）。修复：跳过仅 numpy 路径开放；GLZ 中间纹理 16F→32F 全精度（同一扩展覆盖；精度地板本是输出端 RGBA8，此改为消除疑虑，非修复）
-0.9.30 闸门日志诚实化：[freq] low 时若闸门将运行标注「闸门密检中…」，闸门命中时标注「降频已撤销」——此前 low 先行打印造成「降了又弹」的误读
-0.9.31 默认档定为 gllanczos（WebGL 缺失自动回退 JS 平滑）；拆除 Python 端 PIL 全套（lanczos_up/_HAS_PIL/unsharp，零第三方依赖达成）；新增可见性看门狗与 [vis] 显隐日志——罕见「放大镜消失」事件下次发生必留证据
-0.9.32 perf 行加 bltmax：用户实机 49fps 下 blt 均值 38ms 与帧率矛盾，确诊需看最大值（双峰分布：偶发 DWM 同步长卡顿被累积平均掩盖）
-0.10.0 新增 DXGI Desktop Duplication 抓屏路径（BitBlt 回退保留）：免 DWM 同步门票、只拷 w×h 子区域（~1-3ms）、合成器纹理自带系统光标、无新帧信号天然配合哨兵/跳帧逻辑；多显示器按点选输出、ACCESS_LOST 自动重建。COM vtable 索引待实机首验
-0.10.1 修 DDA 静默回退：_mk_guid 返回元组而非结构体，byref 抛异常被吞→全程 BitBlt；可见性看门狗加 1.5s 启动宽限（修 [lens-wd] 启动瞬间误报）
-0.10.2 修 COM 调用：_vfn 未绑定 this 指针（原型含 c_void_p 但调用未传）→TypeError；改为返回绑定 this 的 lambda。首个实机 COM 错误由 0.10.1 的诊断行精准定位
-0.10.3 诊断全覆盖：hr 失败分支（QI/DuplicateOutput/EnumOutputs/AcquireNextFrame/CreateTexture2D/无输出）全部接 _err 并打印 hex(hr)——0.10.2 实机证明 hr 静默失败存在
-0.10.4 修 IDXGIDevice::GetAdapter 误写成 QI 式两参（实际只收出参一个指针），多塞实参致 hr 垃圾值→静默回退；两个 QI/GetAdapter 失败分支补上 _err
-0.10.5 修 HRESULT 读取宽度：QI 用 c_ulonglong 读 RAX 拾取高 32 位垃圾→幻影 E_NOINTERFACE；HRESULT 一律 c_long（32 位）。此为 DDA 链最后一个系统性 bug
-0.10.6 修 QI 参数顺序三处全反：QueryInterface(this, riid, ppv) 传成了 (出参, GUID)，拿空指针内存当 IID 查→真 E_NOINTERFACE。改为 (GUID, 出参) 并同步 argtypes 槽位
-0.10.7 修 DuplicateOutput vtable 索引 7→22（7 是 IDXGIOutput::GetDesc，误调致 60B 输出写入 8B 指针槽→栈损坏→程序无窗口直接死亡）
-0.10.8 AcquireNextFrame 首调 INVALID_CALL：6 次 warm-up 重试；仍失败则 GetDesc(7) 安全探针验证句柄并上报模式信息
-0.10.9 修 ctypes 符号位坑：c_long 返回的 0x8xxxxxxx 错误码是负数，与正数常量比较永不匹配——重试循环首 attempt 即 break、WAIT_TIMEOUT 判断失效。hr 取回立即 &= 0xFFFFFFFF
-0.10.10 终审：句柄健康(GetDesc 1920x1200)而 AcquireNextFrame 持续 INVALID_CALL=驱动/策略层封锁帧交付，应用层无解（WGC 为剩余路径）。连续失败 3 次即整会话禁用 DDA——修此前失败模式下每帧 ~0.5s 重试的烧钱问题
-0.10.11 按 DDA 规范创建设备：显式枚举适配器 + DRIVER_TYPE_UNKNOWN(0)——官方要求 pAdapter 非空时必须 UNKNOWN，且部分驱动对 NULL+HARDWARE 组合拒帧
-0.10.12 双模式自适应：unknown 与 hardware 两种创建设备路径并存，DuplicateOutput 报 E_INVALIDARG（设备/输出错配）自动切模式重建重试一次——0.10.11 实证文档建议在本机（混合显卡）反而错配
-0.11.0 WGC 抓屏上线（capturekit）：合成器级采集绕开 DDA 帧交付封锁，整屏帧 + numpy 零拷贝切片取鼠标附近区域，WGC 默认含系统光标；WGC→BitBlt 回退链，DDA 退役为代码遗产
-0.11.1 WGC 泵线程化：WGC 推模型静止期不给帧会冻死拉取迭代器（max=1064ms 实锤），后台线程持续消费只留最新帧、grab 永不阻塞；启动打印 capturekit 真实签名治边框参数
-0.11.2 签名解读落地：MonitorSource 无 border 参数（监视器采集本无黄框，删除空转边框探测）；include_cursor 显式 True；AUTO 后端实机证明可交付帧（capturekit 的 DDA 设备创建绕过了封锁 ctypes 版的驱动限制）
-0.11.3 内存泄漏止血：泵 60→30fps、显式 del frame 断引用；perf 行加 rss=；RSS>1.5GB 安全阀自动停用 WGC 回退 BitBlt。泄漏源待 rss 增长曲线定位
-0.11.4 复盘：独立运行无泄漏（疯涨系 PyCharm 运行控制台持有）；修 rss 读取偏移（WorkingSetSize=第3个size_t）；启动行显示 fps=——帧率天花板本就是 CFG 配置，trip 高低交替是 caret 闪烁驱动的哨兵呼吸，自适应按设计工作
-0.11.5 修块映射幻影：w/h 不整除时边缘像素算出 bx/by=grid 越界块（17/16 奇景），np.minimum 钳制到 grid-1
-0.11.6 澄清采集后端：capabilities 实证 monitor AUTO= capturekit 自家 DDA（非 WGC，但帧交付正常）；加 CFG["capture_backend"] 可强制 wgc/dda
-0.11.7 帧率天花板之谜破解：skip=0 证 UI 无罪，元凶是 0.11.3 防泄漏误会降的泵 fps=30——内容供给率=显示帧率。泵改 max(fps+10, 60)，管道余量 14ms 释放
-0.11.8 每秒实时 fps 打印：[fps] proc/s | tick/s | 高低频态——区分「循环节拍」和「实际处理」，帧率问题一眼定位
-0.11.9 capture_backend 按枚举值匹配（成员值是小写字符串如 'auto'，名字不叫 DDA），并打印全部可选后端——下轮日志揭晓本机 DDA 成员名及强行走它的表现
-0.11.10 WDA 防护可配：CFG["exclude_from_capture"]=False 时录屏软件（EV/OBS）可拍到放大镜，自捕获由相交跳帧兜底；默认 True 保持隐身
-0.11.11 托盘新增「对录屏软件隐身」勾选项：运行时切换 WDA，录课前取消勾选即可被 EV/OBS 拍到，自捕获防护自动交接给相交跳帧
-0.11.12 修 0.11.11 的 ID 赋值：13 名字配 12 值（漏 1011）——运行时解包错位，启动即炸
-0.11.13/14 的缓存/填黑方案放弃（残影与多鼠标不可治），回 11.12 基准
-0.11.15 自捕获跳帧判定改为与可见圆精确求交（圆心=窗口中心，半径=直径/2）——此前与 600 透明方窗求交，鼠标未入圆即在透明角活动就误触发定格
-0.11.16 鼠标为准的两级防护：圆外永不冻结（截区 grazing 圆的月牙由 WGC 填黑，0.11.15 的矩形求交仍因截区前缘提前够到圆而误卡——根因是矩形探出半宽）；鼠标进圆才跳帧（11.12 语义）
-0.11.17 用户天才方案落地「抓取瞬间隐身」：鼠标进圆不再冻结——EXCLUDE→等新帧→抓干净图→恢复可见，显示端持续更新（~泵速一半）、录制端约 30Hz 占空比出现、用户屏幕全程无感；零黑块零残影零递归
-0.11.18 瞬间隐身推广到全部抓取（圆外也不再填黑月牙）——重算账：泵速>目标帧率时等待只是「等下一帧合成」，持续速率≈目标；黑块/月牙/圆判定全数移除
-0.11.19 修闪烁：WDA 切换需到下一合成周期才生效，纯时序等待与合成器赛跑必输；加 DwmFlush 同步点（等当前合成完成再抓），抓到的帧保证在 EXCLUDE 状态下合成
-0.11.20 隐身抓取按需触发：仅截区∩圆时启用（圆外普通抓——0.11.18 全帧启用致录制端每帧白闪一次、里外都闪）；圆内偶发单帧脏图暂接受（同合成周期内 WDA 应用与采集快照的顺序竞态，DwmFlush 已消除绝大多数）
-0.11.21 进圆改 1:N 隐身脉冲（用户方案）：1 tick 隐身抓干净图、N tick 显示——录制端可见率 N/(N+1)（inside_duty=10→约91%，~6Hz 轻闪），显示端更新率 tick/(N+1)
-0.11.22 修占空比与 need 门控打架：隐身 tick 强制 need=True（此前圆内静止时门控判 False 连周期抓图都被跳过→画面冻死）；隐身 tick 续冷却期保持高频态稳定
-0.11.23 隐身触发域扩大到整个窗口矩形（含透明环）——0.11.22 按可见圆判定，鼠标进入透明窗口角落漏判，采集对 WebView2 分层透明区行为不可控导致镜头像素渗入
-0.11.24 录制闪烁三连修：等帧窗口 16→8ms（EXCLUDE 时长减半，闪烁率∝EXCLUDEms/周期ms——此前误称91%可见，实际duty=10时约21%缺失，致歉）；脏帧按边框色检出重抓（修偶发自己放大自己/红圈渗入）；inside_duty 默认 10→15
-0.12.0 按窗口过滤思路重做自捕获防护：录屏可见时 WDA_NONE 保持稳定，不再逐帧 EXCLUDE/NONE（根治录制闪烁与 1:N 占空比降帧）；采集泵维护剔除镜头区域的桌面背景，重叠截区改取干净背景；WGC 关闭旧光标采集，统一合成当前光标，避免背景缓存残影/多鼠标
-0.12.1 回退 0.12.0 的背景缓存与二次光标合成（分别导致内容不更新、鼠标残影）；恢复 WGC 原生光标，重叠截区改用 Magnification API 的 MagSetWindowFilterList 实时排除镜头窗口，WDA_NONE 仍保持稳定
-0.12.2 撤掉 Magnification 路径（实测仍自捕获）；严格按参考文章改为 GDI+PrintWindow：镜头区域用 PaintDesktop 重建背景，再按 Z 序实时重绘其他顶层窗口（PW_RENDERFULLCONTENT），不使用旧帧缓存、不切换 WDA；重叠区仅合成一次当前光标
-0.12.3 优化重叠区性能：PrintWindow 不再完整渲染各窗口到离屏位图再 BitBlt，改为 SelectClipRgn 限定目标交集、SetViewportOrgEx 对齐窗口坐标后直接画入截区，去掉大位图分配/切换和整窗额外拷贝
-0.12.4 修 0.12.3 直接 PrintWindow 的坐标偏移；主采集统一 WGC/DXGI，PrintWindow 移入后台线程并用 numpy BGRA 双缓冲：抓帧按当前镜头/截区坐标覆盖最新重建背景，再按掩码恢复当前帧原生光标；移除运行中的 BitBlt 抓屏、合成及回退路径
-0.12.5 修光标抖动/重影：WGC/DXGI 关闭原生光标（其位置属于泵帧时刻，与当前截区错位），统一按当前鼠标坐标用 numpy 合成一次彩色/单色光标；启动位置按可见圆钳制到虚拟屏，修鼠标靠屏幕边缘启动时镜头不可见
-0.12.6 修非过滤路径光标拖尾：固定 capturekit DXGI 后端（include_cursor=False 明确禁用其软件光标），避免 auto/WGC 在部分系统仍交付含光标帧；启动日志改打印真实 backend_name
-0.12.7 修 0.12.6 后端名写错：capturekit 枚举值是 dxgi 而非 dda，旧值被判未知并回退 auto；真实 backend_name 延至泵线程首帧后打印（frames() 为惰性启动，此前打印为空）
-0.12.8 修内容 Canvas 光标拖尾：源帧保持纯桌面，光标移到两个独立合成层（普通 + difference 反色），每帧仅更新位置；彩色/单色光标图像仅在句柄变化时上传，不再把光标写进待编码帧
-0.12.9 修双指针：独立层改为 left/top 直接扣除热点×zoom、transform 仅 scale，避免 translate+scale 顺序造成偏心；指针进入可见圆时成对调用 ShowCursor 隐藏系统指针，离开/隐藏/退出均恢复
-0.13.0 撤销 0.12.5~0.12.9 的独立光标层、Sprite 上传和 ShowCursor（多指针回归）；恢复普通路径原生光标，仅录屏重叠区在背景覆盖后用当前坐标 numpy 合成一次——保留用户实测该状态完全正常的组合
-0.13.1 修旧位置残影：内容 Canvas 从 clearRect+source-over 改为 globalCompositeOperation=copy 整帧覆盖，禁止上一帧光标像素参与当前帧混合；不改采集和光标路径
-0.14.0 光标收口到唯一 JS drawMarker：截图固定不含系统光标，Python 不再合成；默认画居中假箭头，show_cursor 仅控制该标记；系统真实指针进入可见圆时隐藏、离开/退出恢复
-0.15.0 支持真实光标动画：撤销 drawMarker 假箭头，改 JS 独立真实光标层（普通+difference 反色）；Python 每 1/30s 重读当前光标图像，兼容 hCursor 不变的动画帧，像素相同则不上传；位置仍每帧独立更新
-0.15.1 排查多指针来源：重新固定 dxgi + include_cursor=False（0.13 回 auto 后无法保证截图无光标）；ShowCursor 转换打印真实计数，区分采集光标、JS 光标和系统真实指针
-0.15.2 JS 光标收敛为唯一 Canvas：移除 difference 反色第二图层；单色光标的反色像素直接映射为白色可见像素，保留动画帧更新，排除 JS 双图层造成双指针
-0.16.0 按诊断结果移除 JS 光标：关闭 JS 后仍有抖动指针证明其来自抓图帧，截区改用该帧 DXGI 光标坐标；进圈的正常指针是系统真实指针，ShowCursor 无效，改逐拍 SetCursor(NULL) 并在离开/退出恢复；录屏重叠区按同一帧坐标合成
-0.17.0 消除双时钟抖动：截图 include_cursor=False，删除泵帧光标元数据及 current/frame 坐标回退；截区只按当前 cur 居中，所有模式统一用 cur-x-hotspot 合成真实光标（非边缘时恒定），动画仅每 1/30s 更新图像，JS 不参与光标
-0.18.0 移除 NumPy/capturekit 依赖：WGC 与 PrintWindow 双缓冲改用固定 bytearray + C 层按行复制；真实光标动画用掩码查表与局部 Alpha 合成；随机哨兵保留，静止跳帧改用 bytes 精确比较
-0.18.1 修 high→low 闸门在 need 之后计算而可能空过；新增 30Hz 光标精灵轮询，低频待机时动画换帧立即续高频，不再等待 low_interval
-0.18.2 整帧精确比较直接驱动升频/续高频，随机点未命中也不再漏掉插入符等小范围闪烁；随机哨兵保留块定位、热度与诊断，移除失效的 min_blocks 门槛
-0.19.0 状态机改为 high 由哨兵检测、未命中再由 bytes 复核，相同才立即降 low；low 仅 bytes 精确比较升 high；移除 low 加密采样、密检闸门和固定 1.5s 冷却
-0.19.1 高频降频加入 stable_delay=0.5s 连续静默确认，哨兵未命中且 bytes 相同才计时，任何变化重新计时，消除插入符等周期闪烁造成的 high/low 抖动
-0.19.2 清理 PyCharm 增强警告：原生调用异常类型收窄，线程保活边界局部豁免；COM 结构体 CapWords、回调未用形参、局部大写及外部变量遮蔽修正，不改变状态机
-0.19.3 修剩余检查：双缓冲列表显式可空类型、DDA hr 初始化 int、窗口枚举回调改名；主循环宽异常豁免移至 try 语句
-0.19.4 自有 WGC 成员 _backs 同样显式声明为 list[_PixelBuffer | None]，修 PyCharm 最后一项赋值类型警告
-0.9.13 哨兵随机化第二形态·区域增量；EWA 档加 RCAS 锐化 pass（观感偏暗系无锐化对比错觉，仿真证实 DC 中性）：小区域变化（<=1/3 块）只传变化块、客户端 putImageData 局部更新；跳帧/换档/链超长自动整帧重同步防错位累积；哨兵检测域=原始抓屏图，lanczos 档变化块映射到输出域并外扩一圈（核渗余量数学覆盖）根除边界马赛克
-0.9.11 新增第四档 EWA LanczosSharp（Jinc）：WebGL2 极坐标圆形支持域 + LUT + 权重归一化；
-       参数与 mpv 一致（blur=0.9812505837223707），同步 readPixels 回读；WebGL2 不可用时回退 JS
-0.9.10 首屏即应用 CFG 直径，修首次滚轮从默认 600 跳变；新增 --admin 按需 UAC 提权；
-       拖动按当前可见圆直径钳制，透明区仍可探出屏幕，可见圆不再被拖出虚拟屏
-0.9.9  谨慎评审：修复 GDI 位图仍选入 DC 就删除导致的泄漏；置顶检测改查实际 Z 序；
-       LL 钩子识别左右 Alt、抑制热键自动重复，并兜底单个热键注册失败；托盘调倍/光标切换立即补帧
-0.9.8  修复画面冻结真凶：回滚 0.9.1 引入的 id<=lastId 误判——deflate 异步路径中当前帧解压完成时 lastId 已等于 id，<= 恒真导致每帧被丢弃、putImageData 永不执行（B1/B2/B3 二分定位；评审建议本身有误，已还原为 <）
-0.9.7  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 注入 --disable-backgrounding-occluded-windows 等三件套：根治"遮挡后台化"导致的画面冻结（JS 正常、日志全绿、像素不更新）
-0.9.6  FSR 输出改同步 readPixels 回读（drawImage(离屏GL canvas) 在部分 WebView2 上静默不刷新，是 0.9.5 画面冻结的最大嫌疑）；红果类抢键鼠应用建议管理员身份运行
-0.9.5  卡死诊断：停摆看门狗（>3s 无帧打印 need/busy/inflight/visible/frame_id）；置顶重申改为失去置顶时才执行；删除 Python 侧冗余 alpha 填充（JS 已写 alpha，省 6ms/帧）
-0.9.4  偶发几帧不更新：JS ImageData 缓冲复用+解码/换序单循环（减 GC 停顿）；红果上 Alt 失效：state_loop 周期重申置顶（应用自置顶曾盖住放大镜）
-0.9.3  评审修订：setScale 撤销 dsf 除法（物理直径=DMAX*s，与 WebView2 补偿与否无关；拖动坐标 dsf 换算保留）；异常路径补降频睡眠防热循环；dispatch 失败归还 inflight；encode 注释/join 超时/WM_QUIT 常量/GetDpiForWindow 签名
-0.9.2  Alt 响应提速：LL 钩子在 Alt 按下/抬起瞬间翻转点击穿透（原抓屏线程轮询最坏 33ms，期间 Alt 按键会被前台程序吃掉），轮询保留兜底
-0.9.1  代码评审修订：托盘图标 IDI_APPLICATION=0x7F00（原 0x7F02 是问号）；退出竞态修复（WM_QUIT 通知 control_loop 真正执行托盘/钩子清理 + join 线程后再关 GDI）；抓屏/lanczos alpha 兜底防镜头透明；zoom 钳制统一 3x；隐藏时按低频节拍睡；capture_loop 整体异常防护；帧去重 id<=lastId；DPI dsf 换算（拖动+setScale）；auto 编码每 900 帧重探；哨兵去切片；PPT 全屏 toggle 打日志；注释修正
-0.9.0  新增 FSR 1.0 放大档（AMD FidelityFX WebGL2 两段式着色器，MIT 移植自 agyild mpv 版）；托盘「放大算法」js→lanczos→fsr 三循环；切换档时重置 FSR 中间纹理+src 画布防残留花屏；WebGL2 不可用时静默回退 JS 平滑
-0.8.5  LANCZOS 档增加 UnsharpMask 锐化（CFG["unsharp"] 可关）
-0.8.4  假箭头尖端精确对圆心；单色光标掩码平面行序翻转（GetDIBits 正高度 bottom-up，垂直不对称光标此前上下颠倒）
-0.8.3  中心标记位置改由可见圆包围盒反算（getBoundingClientRect → canvas 坐标），对 transform 缩放/原点/视口差异稳健
-0.8.2  拖动改自实现（pointer capture + SetWindowPos）：拖出屏幕顶边不再被系统弹回，吸附也消失；窗口可探出边缘，可见圆钳制在虚拟屏内
-0.8.1  直径范围 150~600；DMAX 提至 600（缩放比 0.25~1.0，无需放大拉伸，清晰度最高）；尺寸钳制收进 resize_lens 统一漏斗
-0.8.0  架构改 transform 缩放：窗口固定 360，滚轮调直径=CSS scale（内容+边框一体缩放，几何不动，残影/双圈/错位整类问题根除）；删除 setSize/快照回填/藏圈恢复全套
-0.7.5  红圈回 CSS border 绘制（canvas drawRing 移除）；resize 先藏边框→改尺寸→延时恢复的顺序继续由 resize_lens 保证，无双圈闪现
-0.7.4  resize 顺序：先藏圈→改尺寸→补帧→0.15s 后恢复圈，消除缩小残影；resize_lens 的 call_js 全部收进 view.dispatch（修托盘路径静默失败）
-0.7.3  红圈改按窗口实时尺寸（window.innerWidth）绘制：消除 canvas 尺寸异步落后导致的圈/窗错位
-0.7.2  红圈从 CSS border 移入 canvas 绘制：resize 时旧圈随快照连续形变，消除新旧双圈闪现
-0.7.1  交互修复：resize 中心锚定（光标不被甩出）、resize/调倍数强制立即补帧 + setSize 快照回填（消除低频态透明闪烁）、右键拖改倍数改 Pointer Events 指针捕获（拖出窗口可继续）
-0.7.0  Alt 交互：滚轮调窗口直径（50~300，步进 20）；Alt+右键上下拖调放大倍数（1.0x~3.0x，步进 0.25）
-0.6.9  中心标记改两态循环（红十 ⇄ 无/真光标），消除三态路过「箭头替身」造成的误解
-0.6.8  中心标记与真光标互斥：标记非 none 时不画真光标；光标诊断日志静默（保留加载一行）
-0.6.7  单色光标时序修复：_draw_mono 改到 GetDIBits 之后执行（此前每帧画完即被 GetDIBits 覆盖，光标隐形）
-0.6.6  单色光标合成修正：dest=(dest AND and) XOR xor 完整四组合（修纯反色型 I 光束隐形）；去掉 _draw_mono 错误 staticmethod 装饰器
-0.6.5  SetConsoleCtrlHandler：Ctrl+C/关控制台走 terminate 正常退出，根除回调内 KeyboardInterrupt traceback；光标路径加诊断日志
-0.6.4  单色光标隐形修复：1bpp 行距 4 字节对齐（DPI 缩放光标 48px 时旧公式整行错位）；AND/XOR 平面自动判定；退出路径加拦截打点定位 traceback
-0.6.3  单色光标（I 光束）改掩码手动合成，绕开 DrawIconEx 的驱动相关 ROP 问题；finally 清理段整体 KeyboardInterrupt 兜底；新增 cursor_mask_swap 开关防黑白颠倒
-0.6.2  单色光标（I 光束）异常修复：DIB section 改 bottom-up；文件级压禁 finally 不可达误报（待改库 run() 标注治本）
-0.6.1  traceback：sys.unraisablehook 静默 ctypes 边界 KeyboardInterrupt（send try 生效前的 trampoline 入口）；光标黑方块：位图改 CreateDIBSection；bool(running) 防窄化误报
-0.6.0  真光标画进画面（DrawIconEx+热点对齐，默认开，托盘可关）；中心标记默认改无；send 整体 try 兜住 finally 抢锁打断的 Ctrl+C
-0.5.5  修复：托盘命令 call_js 统一走 view.dispatch（标记/平滑切换失效根因）；send 内捕获 KeyboardInterrupt 止住退出 traceback；control_loop 循环重构消除不可达误报；running 显式 bool 标注
-0.5.4  托盘菜单标注快捷键（\t 右对齐）；新增「PPT 全屏唤醒」菜单项（等价 Ctrl+Alt+M）
-0.5.3  托盘「中心标记」三态循环：红十 / 鼠标指针 / 无
-0.5.2  警告清零：Image.Resampling.LANCZOS 枚举写法；pyright ignore 挪到行尾（Pylance 不认独立上一行）
-0.5.1  修复：LANCZOS 模式色反（双重 BGRA/RGBA 交换）
-0.5.0  画质：LANCZOS 放大通道（CFG["scale"]，需 Pillow）＋托盘「LANCZOS 画质」「平滑放大」开关；14 个静态警告清零（WinError(descr=)、encode_frame 去 w/h、遮蔽改名、except OSError 等）
-0.4.3  哨兵：像素增量阈值(>24/255)滤微光、min_blocks 可配、只在低频→高频翻转时打印；perf 加 trip 计数
-0.4.2  timeBeginPeriod(1) 修 sleep 超睡（高频态跑满 fps）；perf 改区间速率；哨兵输出变化块数
-0.4.1  诊断：高低频切换打印原因、perf 加背压丢帧计数
-0.4.0  哨兵随机化自适应帧率（低频分块随机像素对比，变化升高频+冷却期）；CAPTUREBLT 实验开关；perf 显示实时 fps 与高低频状态
-0.3.4  托盘新增 deflate 压缩开关（勾选态显示当前模式）
-0.3.3  退出清理：Ctrl+C 转统一流程、主动销毁宿主窗口并抽干消息队列，缓解 WebView2 退出 1412 噪音
-0.3.2  修复：页面接上 __window_start_move（按住 Alt 可拖动）；托盘菜单加圆圈大小 ±50
-0.3.1  修复：wintypes 无 HCURSOR/HBRUSH，WNDCLASSW 该两字段用 HANDLE
-0.3.0  实机修复：系统托盘(原始 Win32 零依赖)、WH_KEYBOARD_LL 热键兜底、
-       WDA_EXCLUDEFROMCAPTURE 修复自捕获全红、光标静止降频抓屏
-0.1.0  初版：GDI 抓屏推流 + 圆形放大镜 + PPT 全屏状态机
-0.2.0  两轮评审修订：resize 前后端同步(setSize)、GDI 句柄复用(CaptureCtx)、
-       DPI 老系统降级(argtypes 挪入 hasattr 分支)、DRAG_VK 拖动键可配、
-       默认编码 auto；实机修复：热键 W/A 双名防御注册+诊断、
-       抓屏分段计时(blt/dib) 定位 BitBlt 慢的来源
+运行: python livezoom.py
+提权: python livezoom.py --admin
+快捷键: Ctrl+Alt+H 显示/隐藏；Ctrl+Alt+M PPT 全屏期间临时唤醒
+配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
 # pyright: reportUnreachableCode=false
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.19.4"
+__version__ = "0.26.0"
 
 import base64
 import ctypes
 import ctypes.wintypes as wt
 import json
-import math
 import os
 import random
-import struct
 import subprocess
 import sys
 import threading
 import time
 import traceback
+import winreg
 import zlib
 from array import array
 from collections import OrderedDict
@@ -191,9 +44,22 @@ user32.GetDC.restype = wt.HDC
 user32.GetDC.argtypes = [wt.HWND]
 user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
-user32.GetCursor.restype = wt.HANDLE
-user32.SetCursor.argtypes = [wt.HANDLE]
-user32.SetCursor.restype = wt.HANDLE
+user32.LoadCursorW.argtypes = [wt.HINSTANCE, wt.LPCWSTR]
+user32.LoadCursorW.restype = wt.HANDLE
+user32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT,
+                              ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.LoadImageW.restype = wt.HANDLE
+user32.CreateCursor.argtypes = [wt.HINSTANCE, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+user32.CreateCursor.restype = wt.HANDLE
+user32.CopyIcon.argtypes = [wt.HANDLE]
+user32.CopyIcon.restype = wt.HANDLE
+user32.SetSystemCursor.argtypes = [wt.HANDLE, wt.DWORD]
+user32.SetSystemCursor.restype = wt.BOOL
+user32.DestroyCursor.argtypes = [wt.HANDLE]
+user32.DestroyCursor.restype = wt.BOOL
+user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+user32.SystemParametersInfoW.restype = wt.BOOL
 user32.GetForegroundWindow.restype = wt.HWND
 user32.GetWindow.restype = wt.HWND
 user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
@@ -331,6 +197,7 @@ user32.GetIconInfo.argtypes = [wt.HANDLE, ctypes.c_void_p]
 user32.DrawIconEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, wt.HANDLE,
                               ctypes.c_int, ctypes.c_int, wt.UINT,
                               wt.HANDLE, wt.UINT]
+user32.DrawIconEx.restype = wt.BOOL
 user32.TranslateMessage.argtypes = [ctypes.c_void_p]
 user32.PeekMessageW.restype = wt.BOOL
 user32.PeekMessageW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.UINT, wt.UINT]
@@ -415,6 +282,7 @@ CFG = {
     "filter_fps": 30,           # 镜头下方窗口的后台重绘帧率；前台鼠标抓帧不等待重绘
     "exclude_from_capture": True,  # True=对一切采集器隐身（EV/OBS 也拍不到放大镜）；
                                 # False=保持 WDA_NONE，重叠区用 PrintWindow 实时重建镜头下方内容
+    "capture_border": False,      # WGC 采集时屏幕四周的黄色提示边框；托盘可切换
     "low_interval": 0.2,        # 低频抓帧间隔（秒）：鼠标静止且无变化时每这么久抓一帧
     "stable_delay": 0.5,        # high→low 所需连续静默时长；变化会重新计时，防周期闪烁来回切换
     "sentinel_block_px": 32,    # 哨兵目标块边长（源像素）：grid=clamp(ceil(w/块长),2,grid_max)
@@ -423,11 +291,12 @@ CFG = {
     "sentinel_samples": 2,      # 高频态每块基础采样（30Hz  regime，必须省 CPU）
     "sentinel_hot_bonus": 4,    # 热区额外采样点数上限（0=关闭热度偏置，纯均匀采样）
     "scale": "gllanczos",       # 默认 GL-Lanczos+USM（PIL 管线的 WebGL 复刻，画质等价、
-                                # 像素重活在浏览器进程、零依赖）；WebGL2/扩展不可用时
-                                # 自动回退 JS 平滑
+                                # 像素重活在浏览器进程、零依赖）；当前 WebGL 档失败时尝试
+                                # 另一档，GL-Lanczos/NIS 均不可用才自动回退 JS 平滑
 
     "marker": "cursor",           # cursor=当前坐标合成真实光标（含动画）| cross=红十 | none=无
     "show_cursor": True,          # 当前坐标单次合成真实光标；截图不含原生光标
+    "hide_system_cursor": False,  # 进入可见圆时隐藏系统真实指针；放大画面内的光标不受影响
 }
 DRAG_VK = 0x12                  # 按住临时取消穿透以便拖动：0x12=Alt 0x11=Ctrl 0x10=Shift 0x14=CapsLock
 _DRAG_KEY_ALIASES = {           # LL 钩子通常报告左右键，而非通用修饰键
@@ -438,11 +307,15 @@ _DRAG_KEY_ALIASES = {           # LL 钩子通常报告左右键，而非通用�
 HOTKEY_TOGGLE = 1               # Ctrl+Alt+H  显示 / 隐藏（非 PPT 全屏状态下）
 HOTKEY_WAKE   = 2               # Ctrl+Alt+M  PPT 全屏期间临时唤醒
 PPT_PROCESSES = {"powerpnt.exe", "wpp.exe"}   # PPT / WPS 演示
+SYSTEM_CURSOR_IDS = (32512, 32513, 32514, 32515, 32516, 32642, 32643,
+                     32644, 32645, 32646, 32648, 32649, 32650, 32651)
+SYSTEM_CURSOR_NAMES = dict(zip(SYSTEM_CURSOR_IDS, (
+    "Arrow", "IBeam", "Wait", "Crosshair", "UpArrow", "SizeNWSE", "SizeNESW",
+    "SizeWE", "SizeNS", "SizeAll", "No", "Hand", "AppStarting", "Help")))
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x0001, 0x0002, 0x4000
 VK_H, VK_M = 0x48, 0x4D
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
 GW_HWNDFIRST = 0               # 同类型窗口中 Z 序最高的窗口
-SRCCOPY = 0x00CC0020
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOMOVE = 0x0004, 0x0010, 0x0001, 0x0002
 
 # ------------------------- GDI 抓屏 -------------------------
@@ -499,8 +372,8 @@ WM_QUIT = 0x0012
 WM_TRAY = 0x0401
 ID_TRAY_TOGGLE, ID_TRAY_ZIN, ID_TRAY_ZOUT, ID_TRAY_DIN, ID_TRAY_DOUT, \
     ID_TRAY_ENC, ID_TRAY_SCALE, ID_TRAY_SMOOTH, ID_TRAY_MARKER, ID_TRAY_WAKE, ID_TRAY_CURSOR, \
-    ID_TRAY_EXCLUDE, ID_TRAY_EXIT = \
-    1001, 1002, 1003, 1004, 1005, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1006
+    ID_TRAY_EXCLUDE, ID_TRAY_BORDER, ID_TRAY_HIDE_CURSOR, ID_TRAY_EXIT = \
+    1001, 1002, 1003, 1004, 1005, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1006
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x01, 0x02, 0x04
 NIM_ADD, NIM_DELETE = 0, 2
 
@@ -821,19 +694,53 @@ class AsyncWindowFilter:
                     raw_view[di:di + row_bytes] = front.view[si:si + row_bytes]
 
 
+def _cursor_scheme_signature():
+    """控制面板修改指针时会重写这些值；用原始值检测变化，不依赖 HCURSOR 是否复用。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Cursors") as key:
+            count = winreg.QueryInfoKey(key)[1]
+            return tuple(winreg.EnumValue(key, i)[:2] for i in range(count))
+    except OSError:
+        return None
+def _load_system_cursor_file(cursor_id, width, height):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Cursors") as key:
+            path = winreg.QueryValueEx(key, SYSTEM_CURSOR_NAMES[cursor_id])[0]
+    except OSError:
+        return None
+    if not path:
+        return None
+    return user32.LoadImageW(None, os.path.expandvars(path), 2, width, height, 0x10)
+
+
 class CursorCtx:
     """读取光标精灵；屏幕像素完全由 WGC 提供。"""
     _CACHE_LIMIT = 32
+    _ANIMATION_INTERVAL = 1.0 / 20
+    _MAX_ANIMATION_FRAMES = 256
 
     def __init__(self):
         self.screen = user32.GetDC(None)
         self.mem = gdi32.CreateCompatibleDC(self.screen)
         self._mono = {}
         self._sprites = OrderedDict()
-        self._sprite_refresh = {}
+        self._animations = {}
+        self._animation_started = time.perf_counter()
+        self._animation_cursor = None
         self._animation_poll = 0.0
         self._animation_item = None
         self._animation_visible = False
+        self._scheme_poll = 0.0
+        self._scheme_signature = _cursor_scheme_signature()
+        self._scheme_refresh_until = 0.0
+
+    def _clear_cache(self):
+        self._sprites.clear()
+        self._animations.clear()
+        self._mono.clear()
+        self._animation_item = None
+        self._animation_visible = False
+        self._animation_cursor = None
 
     def _store_sprite(self, hcursor, sprite):
         self._sprites[hcursor] = sprite
@@ -841,13 +748,95 @@ class CursorCtx:
         while len(self._sprites) > self._CACHE_LIMIT:
             evicted, _ = self._sprites.popitem(last=False)
             self._mono.pop(evicted, None)
-            self._sprite_refresh.pop(evicted, None)
+            self._animations.pop(evicted, None)
 
-    def _sprite(self, hcursor, refresh=False):
+    def _sprite(self, hcursor):
+        cursor_changed = hcursor != self._animation_cursor
+        self._animation_cursor = hcursor
+        if hcursor not in self._animations:
+            self._animations[hcursor] = self._load_animation(hcursor)
+        if cursor_changed:
+            self._animation_started = time.perf_counter()
+        frames = self._animations[hcursor]
+        if frames:
+            elapsed = time.perf_counter() - self._animation_started
+            index = int(elapsed / self._ANIMATION_INTERVAL) % len(frames)
+            result = frames[index]
+            self._store_sprite(hcursor, result)
+            return result
         cached = self._sprites.get(hcursor)
-        if cached is not None and not refresh:
+        if cached is not None:
             self._sprites.move_to_end(hcursor)
             return cached
+        return self._load_static_sprite(hcursor)
+
+    @staticmethod
+    def _make_color_sprite(pixels, hx, hy, w, h):
+        alpha = bytes(pixels[3::4])
+        premul = array("H", [0]) * (w * h * 3)
+        for i, a in enumerate(alpha):
+            if a:
+                si, di = i * 4, i * 3
+                premul[di] = pixels[si] * a
+                premul[di + 1] = pixels[si + 1] * a
+                premul[di + 2] = pixels[si + 2] * a
+        return pixels, premul, alpha, hx, hy, w, h
+
+    def _draw_color_frame(self, hcursor, step, hx, hy, w, h):
+        info = BITMAPINFO()
+        hdr = info.bmiHeader
+        hdr.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        hdr.biWidth, hdr.biHeight = w, -h
+        hdr.biPlanes, hdr.biBitCount = 1, 32
+        bits = ctypes.c_void_p()
+        bmp = gdi32.CreateDIBSection(self.screen, ctypes.byref(info), 0,
+                                     ctypes.byref(bits), None, 0)
+        if not bmp:
+            return None
+        previous = gdi32.SelectObject(self.mem, bmp)
+        if not previous:
+            gdi32.DeleteObject(bmp)
+            return None
+        try:
+            ctypes.memset(bits, 0, w * h * 4)
+            if not user32.DrawIconEx(self.mem, 0, 0, hcursor, w, h, step, None, 0x0003):
+                return None
+            pixels = bytearray(ctypes.string_at(bits, w * h * 4))
+        finally:
+            gdi32.SelectObject(self.mem, previous)
+            gdi32.DeleteObject(bmp)
+        return self._make_color_sprite(pixels, hx, hy, w, h)
+
+    def _load_animation(self, hcursor):
+        """DrawIconEx 的 istepIfAniCur 可读取动画真实帧；GetIconInfo 始终只给首帧。"""
+        ii = ICONINFO()
+        if not user32.GetIconInfo(hcursor, ctypes.byref(ii)):
+            return None
+        try:
+            if not ii.hbmColor:
+                return None
+            bm = BITMAP()
+            gdi32.GetObjectW(ii.hbmColor, ctypes.sizeof(BITMAP), ctypes.byref(bm))
+            w, h = bm.bmWidth, bm.bmHeight
+            hx, hy = ii.xHotspot, ii.yHotspot
+        finally:
+            if ii.hbmMask:
+                gdi32.DeleteObject(ii.hbmMask)
+            if ii.hbmColor:
+                gdi32.DeleteObject(ii.hbmColor)
+        frames = []
+        for step in range(self._MAX_ANIMATION_FRAMES):
+            item = self._draw_color_frame(hcursor, step, hx, hy, w, h)
+            if item is None:
+                break
+            frames.append(item)
+        if len(frames) < 2 or len({bytes(item[0]) for item in frames}) < 2:
+            return None
+        print(f"[cursor] 动画光标 {w}x{h}，{len(frames)} 帧，"
+              f"{1.0 / self._ANIMATION_INTERVAL:.0f}fps", flush=True)
+        return frames
+
+    def _load_static_sprite(self, hcursor):
         ii = ICONINFO()
         if not user32.GetIconInfo(hcursor, ctypes.byref(ii)):
             return None
@@ -871,17 +860,10 @@ class CursorCtx:
                     for i, is_visible in enumerate(visible):
                         if is_visible:
                             pixels[i * 4 + 3] = 255
-                    alpha = bytes(pixels[3::4])
-                premul = array("H", [0]) * (w * h * 3)
-                for i, a in enumerate(alpha):
-                    if a:
-                        si, di = i * 4, i * 3
-                        premul[di] = pixels[si] * a
-                        premul[di + 1] = pixels[si + 1] * a
-                        premul[di + 2] = pixels[si + 2] * a
-                result = (pixels, premul, alpha, ii.xHotspot, ii.yHotspot, w, h)
+                result = self._make_color_sprite(
+                    pixels, ii.xHotspot, ii.yHotspot, w, h)
             else:
-                mono = None if refresh else self._mono.get(hcursor)
+                mono = self._mono.get(hcursor)
                 if mono is None:
                     mono = self._mono[hcursor] = self._load_mono_mask(
                         ii.hbmMask, announce=hcursor not in self._mono)
@@ -918,6 +900,74 @@ class CursorCtx:
                         for y in range(h - 1, -1, -1))
         return self._mask_bits(rows, w, h, stride, _BIT_ZERO)
 
+    def preload_system_cursors(self, on_cached=None):
+        """缓存所有标准角色；提供回调时先透明化，再从独立文件句柄补全动画。"""
+        active_cursor = self._animation_cursor
+        animation_started = self._animation_started
+        cursors = []
+        for cursor_id in SYSTEM_CURSOR_IDS:
+            hcursor = user32.LoadCursorW(None, wt.LPCWSTR(cursor_id))
+            if hcursor:
+                cursors.append((cursor_id, hcursor))
+        if on_cached is not None:
+            ci = CURSORINFO()
+            ci.cbSize = ctypes.sizeof(CURSORINFO)
+            if user32.GetCursorInfo(ctypes.byref(ci)):
+                cursors.sort(key=lambda item: item[1] != ci.hCursor)
+        deferred = []
+        try:
+            for cursor_id, hcursor in cursors:
+                source = None
+                if on_cached is not None:
+                    item = self._load_static_sprite(hcursor)
+                    if item is not None:
+                        source = _load_system_cursor_file(cursor_id, item[5], item[6])
+                if source is None:
+                    self._sprite(hcursor)
+                else:
+                    source_item = self._load_static_sprite(source)
+                    if source_item is not None:
+                        self._store_sprite(hcursor, source_item)
+                        self._sprites.pop(source, None)
+                        self._mono.pop(hcursor, None)
+                        source_mono = self._mono.pop(source, None)
+                        if source_mono is not None:
+                            self._mono[hcursor] = source_mono
+                    deferred.append((hcursor, source))
+                if on_cached is not None and not on_cached(cursor_id):
+                    return False
+            for hcursor, source in deferred:
+                self._animations[hcursor] = self._load_animation(source)
+        finally:
+            self._animation_cursor = active_cursor
+            self._animation_started = animation_started
+            for _, source in deferred:
+                user32.DestroyCursor(source)
+        return True
+
+    def poll_scheme(self, interval=0.25):
+        now = time.perf_counter()
+        if now < self._scheme_refresh_until:
+            self._clear_cache()
+        changed = False
+        if now - self._scheme_poll >= interval:
+            self._scheme_poll = now
+            signature = _cursor_scheme_signature()
+            if signature is not None:
+                if self._scheme_signature is not None and signature != self._scheme_signature:
+                    self._clear_cache()
+                    self._scheme_refresh_until = now + 1.0
+                    changed = True
+                    print("[cursor] 系统指针方案已变化，重新加载光标", flush=True)
+                self._scheme_signature = signature
+        return changed
+
+    def reload_system_cursors(self, on_cached):
+        """方案变化后逐角色缓存新图并立即隐藏，避免读回透明替换图。"""
+        self._clear_cache()
+        self._scheme_refresh_until = 0.0
+        return self.preload_system_cursors(on_cached)
+
     def poll_animation(self):
         """低频时也以 30Hz 检查光标小图；只有精灵换帧才唤醒整幅采集。"""
         if not CFG.get("show_cursor") or CFG.get("marker") == "cross":
@@ -935,11 +985,11 @@ class CursorCtx:
             changed = self._animation_visible
             self._animation_visible = False
             self._animation_item = None
+            self._animation_cursor = None
             return changed
-        item = self._sprite(ci.hCursor, refresh=True)
+        item = self._sprite(ci.hCursor)
         if item is None:
             return False
-        self._sprite_refresh[ci.hCursor] = now
         pixels, aux, alpha_or_xor = item[:3]
         previous = self._animation_item
         changed = not self._animation_visible or previous is None or previous[0] != ci.hCursor
@@ -960,11 +1010,7 @@ class CursorCtx:
         ci.cbSize = ctypes.sizeof(CURSORINFO)
         if not user32.GetCursorInfo(ctypes.byref(ci)) or not (ci.flags & 1):
             return
-        now = time.perf_counter()
-        refresh = now - self._sprite_refresh.get(ci.hCursor, 0.0) >= 1.0 / 30
-        item = self._sprite(ci.hCursor, refresh=refresh)
-        if refresh:
-            self._sprite_refresh[ci.hCursor] = now
+        item = self._sprite(ci.hCursor)
         if item is None:
             return
         pixels, aux, alpha_or_xor, hx, hy, cw, ch = item
@@ -1046,10 +1092,7 @@ class CursorCtx:
         return cw, ch, stride, xor_p, and_p
 
     def close(self):
-        self._sprites.clear()
-        self._mono.clear()
-        self._sprite_refresh.clear()
-        self._animation_item = None
+        self._clear_cache()
         gdi32.DeleteDC(self.mem)
         user32.ReleaseDC(None, self.screen)
 
@@ -1061,9 +1104,7 @@ except _NATIVE_ERRORS:
     _d3d11 = None
 
 
-class _GUID(ctypes.Structure):
-    _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD),
-                ("Data4", wt.BYTE * 8)]
+_GUID = GUID
 
 
 def _make_guid(d1, d2, d3, d4):
@@ -1248,8 +1289,10 @@ class WGCapture:
         self.last_blt = self.last_dib = 0.0
         self._closed = False
         self._lock = threading.Lock()
+        self._border_lock = threading.Lock()
+        self._border_required = bool(CFG.get("capture_border", False))
+        self.session3 = None
         self._latest = None
-        self._seq = 0
         self._backs: list[_PixelBuffer | None] = [None, None]
         self._back_index = 0
         self._left = self._top = 0
@@ -1302,7 +1345,6 @@ class WGCapture:
             interop.release()
         size = _WSize()
         self.item.hcall(7, (ctypes.c_void_p,), ctypes.byref(size))
-        self.item_size = (size.Width, size.Height)
         statics = _wfactory("Windows.Graphics.Capture.Direct3D11CaptureFramePool",
                             _wguid("589B103F-6BBC-5DF5-A991-02E28B3B66D5"))
         try:
@@ -1320,6 +1362,16 @@ class WGCapture:
             session2.hcall(7, (ctypes.c_ubyte,), 0)
         finally:
             session2.release()
+        self.session3 = self.session.try_query(
+            _wguid("F2CDD966-22AE-5EA1-9596-3A289344C3BE"))
+        try:
+            actual = self.set_border_required(self._border_required)
+            if actual is None:
+                print("[capture] 系统不支持屏幕采集黄边开关", flush=True)
+            else:
+                print(f"[capture] 屏幕采集黄边={'开启' if actual else '关闭'}", flush=True)
+        except _NATIVE_ERRORS as e:
+            print(f"[capture] 屏幕采集黄边设置失败: {e}", flush=True)
         self._frame_event = threading.Event()
         self._frame_delegate = _WDelegate(_frame_arrived_iid(), self._frame_event.set)
         self._frame_token = ctypes.c_int64()
@@ -1370,7 +1422,6 @@ class WGCapture:
                                        mapped.pData + row * mapped.RowPitch, row_bytes)
                 with self._lock:
                     self._latest = back
-                    self._seq += 1
                 self._back_index = 1 - self._back_index
             finally:
                 self.ctx.call(15, None, (ctypes.c_void_p, wt.UINT),
@@ -1416,6 +1467,8 @@ class WGCapture:
                 except _NATIVE_ERRORS:
                     pass
                 self._frame_delegate.release()
+            if self.session3 is not None:
+                self.session3.release()
             for name in ("session", "pool"):
                 obj = getattr(self, name, None)
                 if obj is not None:
@@ -1426,6 +1479,18 @@ class WGCapture:
                     obj.release()
             if ro_initialized:
                 _combase.RoUninitialize()
+
+    def set_border_required(self, required):
+        """设置并读回系统实际值；采集尚未就绪或系统不支持时返回 None。"""
+        required = bool(required)
+        with self._border_lock:
+            self._border_required = required
+            if self.session3 is None or not self.session3.ptr:
+                return None
+            self.session3.hcall(7, (ctypes.c_ubyte,), required)
+            actual = ctypes.c_ubyte()
+            self.session3.hcall(6, (ctypes.c_void_p,), ctypes.byref(actual))
+            return bool(actual.value)
 
     def grab(self, x, y, w, h):
         if not self.ok:
@@ -1468,25 +1533,19 @@ def sentinel_grid_for(w):
     gmax = max(2, int(CFG.get("sentinel_grid_max", 16)))
     return max(2, min(gmax, (w + bp - 1) // bp))
 
-def sentinel_diff(cur, prev, w, h, grid=None, hot=None, use_bonus=True, samples=None):
-    """哨兵随机化·热度偏置版（已发表算法的演进）：帧分 grid×grid 块，
-    每块采样数 = 基础 + 热区加成。刚变化过的块更可能继续变化（驻留光标闪烁、
-    固定区域视频），采样预算向热区倾斜；冷区保留基础采样防饿死。
-    返回变化块索引列表；hot 为 {块索引: 热度} 可写状态（None 则纯均匀采样）。
-    use_bonus=False 可关闭热区加投，仅维护热度计数。该采样不再决定高低频切换，
-    只服务高频期的热度采样；精确 bytes 比较负责变化检测。"""
-    grid = grid or sentinel_grid_for(w)
+def sentinel_diff(cur, prev, w, h, hot):
+    """按块随机采样并维护变化热度；精确 bytes 比较另行负责变化判定。"""
+    grid = sentinel_grid_for(w)
     gw = max(1, w // grid)
     gh = max(1, h // grid)
-    base = max(1, int(samples if samples is not None else CFG.get("sentinel_samples", 4)))
-    hot_cap = max(0, int(CFG.get("sentinel_hot_bonus", 4)))   # 热区采样加成上限（0=关闭偏置）
+    base = max(1, int(CFG.get("sentinel_samples", 4)))
+    hot_cap = max(0, int(CFG.get("sentinel_hot_bonus", 4)))
     blocks = []
     for by in range(grid):
         y0 = by * gh
         for bx in range(grid):
             b = by * grid + bx
-            n = base + (min(hot_cap, hot.get(b, 0))
-                        if (hot is not None and use_bonus) else 0)
+            n = base + min(hot_cap, hot.get(b, 0))
             hit = False
             for _ in range(n):
                 x = bx * gw + _rng.randrange(gw)
@@ -1499,9 +1558,8 @@ def sentinel_diff(cur, prev, w, h, grid=None, hot=None, use_bonus=True, samples=
                     break
             if hit:
                 blocks.append(b)
-                if hot is not None:
-                    hot[b] = min(hot_cap, hot.get(b, 0) + 1)
-            elif hot is not None and hot.get(b):
+                hot[b] = min(hot_cap, hot.get(b, 0) + 1)
+            elif hot.get(b):
                 hot[b] -= 1        # 未命中即降温：热区冷却回基础采样
     return blocks
 
@@ -1527,6 +1585,14 @@ def encode_frame(raw, state):
 
 def clamp(v, lo, hi):
     return lo if v < lo else hi if v > hi else v
+
+
+def point_in_lens(x, y, rect, diameter):
+    """系统指针隐藏和恢复共用的可见圆命中测试，不使用宿主透明方窗。"""
+    cx = (rect.left + rect.right) / 2
+    cy = (rect.top + rect.bottom) / 2
+    radius = diameter / 2
+    return (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2
 
 
 def lens_window_drag_limits(vx, vy, vw, vh, diameter):
@@ -1599,192 +1665,461 @@ def foreground_is_ppt_fullscreen():
 
 
 
-# ---------------- EWA LanczosSharp（Jinc）权重表，参数与 mpv 一致 ----------------
-# 核定义来源：mpv video/out/filter_kernels.c（New BSD License，亦可按 LGPL-2.1-or-later）。
-# 极坐标采样结构参考：mpv video/out/gpu/video_shaders.c（LGPL-2.1-or-later）。
-# https://github.com/mpv-player/mpv/blob/master/video/out/filter_kernels.c
-# https://github.com/mpv-player/mpv/blob/master/video/out/gpu/video_shaders.c
-# 本移植部分按 LGPL-2.1-or-later 提供；完整源代码随本脚本交付，不链接 mpv 二进制。
-EWA_JINC_R3 = 3.2383154841662362
-EWA_WINDOW_RADIUS = 1.2196698912665045
-EWA_BLUR = 0.9812505837223707
-EWA_RADIUS = EWA_BLUR * EWA_JINC_R3
-EWA_LUT_SIZE = 256
+# ---------------- NVIDIA Image Scaling 1.0.3（NVScaler，WebGL2 实验移植） ----------------
+# 来源：https://github.com/NVIDIAGameWorks/NVIDIAImageScaling
+# NIS/NIS_Scaler.h、NIS/NIS_Config.h，Copyright(c) 2022 NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# The MIT License(MIT)
+# Permission is hereby granted, free of charge, to any person obtaining a copy of
+# this software and associated documentation files(the "Software"), to deal in
+# the Software without restriction, including without limitation the rights to
+# use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+# the Software, and to permit persons to whom the Software is furnished to do so,
+# subject to the following conditions:
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+# 官方 compute shader 用共享内存复用邻域；WebGL2 改为源图亮度/边缘预计算 + 输出缩放。
+# 官方配置拒绝 2x 以上；本实验档按用户要求保留同一数学路径，允许到 3x。
+NIS_COEF_SCALER_B64 = (
+    "AAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAAADtDT47qRNQvAAAgD/QRFg8idJeuwAAAAAAAAAAAAAAADtwzjsW+8u8"
+    "sp1/P2Rd3DyJ0t67AAAAAAAAAAAAAAAA4C0QPJjdE72k334/5/spPVXBKLxvEgM6AAAAAAAAAABbsT88gSZCvVtCfj/5MWY9"
+    "HqdovG8SAzoAAAAAAAAAAB6naDz67Wu9+1x9P7wFkj10RpS8bxIDOgAAAAAAAAAAufyHPAMJir2jAXw/xf6yPVg5tLxvEoM6"
+    "AAAAAAAAAAAHX5g8vw6cvfp+ej/0/dQ90ETYvKabxDoAAAAAAAAAAJ7vpzx7FK693gJ5PyL99j1IUPy8bxIDOwAAAAAAAAAA"
+    "7FG4PO0Nvr0i/XY/TYQNPuAtEL1SSR07AAAAAAAAAADvycM8XwfOvbgedT8Jih8+nDMive0NPjsAAAAAAAAAAKkT0DyI9Nu9"
+    "Ad5yP6H4MT590DO9idJeOwAAAAAAAAAA0ETYPPkP6b1OYnA/lIdFPoLiR73gLZA7AAAAAAAAAADTvOM8s+rzvYSebT9Q/Fg+"
+    "iPRbvS6QoDsAAAAAAAAAAPrt6zzb+f69g8BqP0SLbD5E+m29ylTBOwAAAAAAAAAAjgbwPG+BBL6C4mc/EoOAPiUGgb07cM47"
+    "AAAAAAAAAAC1N/g8zH8Ivm+BZD+DwIo+KA+Lvdc07zsAAAAAAAAAAEhQ/DwW+wu+l/9gP30/lT4rGJW9ufwHPAAAAAAAAAAA"
+    "SFD8PGB2D76Enl0/d76fPsDsnr0HXxg8AAAAAAAAAABuNAA9vAUSvuzAWT/6fqo+w/WovVXBKDwAAAAAAAAAAG40AD3P9xO+"
+    "xtxVP30/tT7F/rK9NIA3PAAAAAAAAAAAbjQAPQaBFb6lvVE/iUHAPsgHvb2C4kc8AAAAAAAAAABuNAA9K4cWvvtcTT8MAss+"
+    "pgrGvfd1YDwAAAAAAAAAAEhQ/DwZcxe+FR1JP6JF1j6pE9C91zRvPAAAAAAAAAAAtTf4PBlzF740okQ/kzrhPocW2b0kl388"
+    "AAAAAAAAAAAhH/Q8GXMXvsUgQD+fPOw+ZRnivbn8hzwAAAAAAAAAAI4G8Dwrhxa+CD07P6s+9z7V5+q9dEaUPAAAAAAAAAAA"
+    "+u3rPAaBFb4UPzY/IEEBP/wY873jpZs8AAAAAAAAAADTvOM8z/cTvuVhMT8nwgY/tRX7vQrXozwAAAAAAAAAAECk3zzOiBK+"
+    "aCIsPy1DDD8lBgG+xSCwPAAAAAAAAAAA0ETYPIV8EL7nHSc/pb0RP4EEBb7sUbg8AAAAAAAAAACpE9A8XwcOvmreIT/nHRc/"
+    "ufwHvluxvzwAAAAAAAAAAILixzzx9Aq+KH4cPyh+HD/x9Aq+guLHPAAAAAAAAAAAW7G/PLn8B77nHRc/at4hP18HDr6pE9A8"
+    "AAAAAAAAAADsUbg8gQQFvqW9ET/nHSc/hXwQvtBE2DwAAAAAAAAAAMUgsDwlBgG+LUMMP2giLD/OiBK+QKTfPAAAAAAAAAAA"
+    "CtejPLUV+70nwgY/5WExP8/3E77TvOM8AAAAAAAAAADjpZs8/BjzvSBBAT8UPzY/BoEVvvrt6zwAAAAAAAAAAHRGlDzV5+q9"
+    "qz73Pgg9Oz8rhxa+jgbwPAAAAAAAAAAAufyHPGUZ4r2fPOw+xSBAPxlzF74hH/Q8AAAAAAAAAAAkl388hxbZvZM64T40okQ/"
+    "GXMXvrU3+DwAAAAAAAAAANc0bzypE9C9okXWPhUdST8Zcxe+SFD8PAAAAAAAAAAA93VgPKYKxr0MAss++1xNPyuHFr5uNAA9"
+    "AAAAAAAAAACC4kc8yAe9vYlBwD6lvVE/BoEVvm40AD0AAAAAAAAAADSANzzF/rK9fT+1PsbcVT/P9xO+bjQAPQAAAAAAAAAA"
+    "VcEoPMP1qL36fqo+7MBZP7wFEr5uNAA9AAAAAAAAAAAHXxg8wOyevXe+nz6Enl0/YHYPvkhQ/DwAAAAAAAAAALn8BzwrGJW9"
+    "fT+VPpf/YD8W+wu+SFD8PAAAAAAAAAAA1zTvOygPi72DwIo+b4FkP8x/CL61N/g8AAAAAAAAAAA7cM47JQaBvRKDgD6C4mc/"
+    "b4EEvo4G8DwAAAAAAAAAAMpUwTtE+m29RItsPoPAaj/b+f69+u3rPAAAAAAAAAAALpCgO4j0W71Q/Fg+hJ5tP7Pq873TvOM8"
+    "AAAAAAAAAADgLZA7guJHvZSHRT5OYnA/+Q/pvdBE2DwAAAAAAAAAAInSXjt90DO9ofgxPgHecj+I9Nu9qRPQPAAAAAAAAAAA"
+    "7Q0+O5wzIr0Jih8+uB51P18Hzr3vycM8AAAAAAAAAABSSR074C0QvU2EDT4i/XY/7Q2+vexRuDwAAAAAAAAAAG8SAztIUPy8"
+    "Iv32Pd4CeT97FK69nu+nPAAAAAAAAAAAppvEOtBE2Lz0/dQ9+n56P78OnL0HX5g8AAAAAAAAAABvEoM6WDm0vMX+sj2jAXw/"
+    "AwmKvbn8hzwAAAAAAAAAAG8SAzp0RpS8vAWSPftcfT/67Wu9HqdoPAAAAAAAAAAAbxIDOh6naLz5MWY9W0J+P4EmQr1bsT88"
+    "AAAAAAAAAABvEgM6VcEovOf7KT2k334/mN0TveAtEDwAAAAAAAAAAAAAAACJ0t67ZF3cPLKdfz8W+8u8O3DOOwAAAAAAAAAA"
+    "AAAAAInSXrvQRFg8AACAP6kTULztDT47AAAAAAAAAAA="
+)
+NIS_COEF_USM_B64 = (
+    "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"
+)
 
+NIS_CONFIG_GLSL = r"""
+uniform float uDetectRatio;
+uniform float uDetectThres;
+uniform float uMinContrastRatio;
+uniform float uRatioNorm;
+uniform float uContrastBoost;
+uniform float uEps;
+uniform float uSharpStartY;
+uniform float uSharpScaleY;
+uniform float uSharpStrengthMin;
+uniform float uSharpStrengthScale;
+uniform float uSharpLimitMin;
+uniform float uSharpLimitScale;
+"""
 
-def _bessel_j1(x):
-    """J1 的幂级数；本 LUT 自变量最大约 10.2，该区间可直接稳定求和。"""
-    term = x / 2.0
-    total = term
-    for m in range(1, 80):
-        term *= -(x * x / 4.0) / (m * (m + 1))
-        total += term
-        if abs(term) <= 1e-16 * max(1.0, abs(total)):
-            break
-    return total
-
-
-def _jinc(x):
-    if abs(x) < 1e-8:
-        return 1.0
-    x *= math.pi
-    return 2.0 * _bessel_j1(x) / x
-
-
-def _build_ewa_lut():
-    """生成 mpv 的极坐标 LUT：jinc(d/blur) × jinc 窗，并记录有效半径。"""
-    values = []
-    cutoff = 0.0
-    for i in range(EWA_LUT_SIZE):
-        r = i * EWA_RADIUS / (EWA_LUT_SIZE - 1)
-        weight = (_jinc(r / EWA_BLUR)
-                  * _jinc(r / EWA_RADIUS * EWA_WINDOW_RADIUS))
-        values.append(weight)
-        if abs(weight) > 1e-3:
-            cutoff = r
-    packed = struct.pack("<" + "f" * len(values), *values)
-    return base64.b64encode(packed).decode("ascii"), cutoff
-
-
-EWA_LUT_B64, EWA_RADIUS_CUTOFF = _build_ewa_lut()
-
-EWA_FS_GLSL = """#version 300 es
-precision highp float;
-uniform sampler2D uSrc;
-uniform sampler2D uLut;
-uniform vec2 uSrcSize;
-in vec2 vUv;
-out vec4 fragColor;
-const float EWA_RADIUS = __EWA_RADIUS__;
-const float EWA_RADIUS_CUTOFF = __EWA_RADIUS_CUTOFF__;
-const float EWA_LUT_SIZE = __EWA_LUT_SIZE__;
-void main() {
-  vec2 pos = vUv;
-  vec2 size = uSrcSize;
-  vec2 pt = 1.0 / size;
-  vec2 fcoord = fract(pos * size - vec2(0.5));
-  vec2 base = pos - fcoord * pt;
-  vec4 color = vec4(0.0);
-  float wsum = 0.0;
-  // ceil(radius_cutoff)=4：与 mpv 一样覆盖 [-3,4]，再按圆形支持域裁剪。
-  for (int y = -3; y <= 4; y++) {
-    for (int x = -3; x <= 4; x++) {
-      float d = length(vec2(float(x), float(y)) - fcoord);
-      if (d < EWA_RADIUS_CUTOFF) {
-        // LUT_POS：把 [0,1] 映射到纹素中心，避免首尾半个纹素偏移。
-        float lutPos = (d / EWA_RADIUS * (EWA_LUT_SIZE - 1.0) + 0.5) / EWA_LUT_SIZE;
-        float w = texture(uLut, vec2(lutPos, 0.5)).r;
-        vec4 in0 = texture(uSrc, base + pt * vec2(float(x), float(y)));
-        color += vec4(w) * in0;
-        wsum += w;
-      }
-    }
-  }
-  fragColor = vec4(color.rgb / vec3(wsum), 1.0);
+NIS_COMMON_GLSL = r"""
+float getY(vec3 rgb) {
+  return 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+}
+vec4 GetEdgeMap(float p[9]) {
+  float g_0 = abs(p[0] + p[1] + p[2] - p[6] - p[7] - p[8]);
+  float g_45 = abs(p[3] + p[0] + p[1] - p[7] - p[8] - p[5]);
+  float g_90 = abs(p[0] + p[3] + p[6] - p[2] - p[5] - p[8]);
+  float g_135 = abs(p[3] + p[6] + p[7] - p[1] - p[2] - p[5]);
+  float g_0_90_max = max(g_0, g_90);
+  float g_0_90_min = min(g_0, g_90);
+  float g_45_135_max = max(g_45, g_135);
+  float g_45_135_min = min(g_45, g_135);
+  if (g_0_90_max + g_45_135_max == 0.0) return vec4(0.0);
+  float e_0_90 = min(g_0_90_max / (g_0_90_max + g_45_135_max), 1.0);
+  float e_45_135 = 1.0 - e_0_90;
+  bool c_0_90 = (g_0_90_max > (g_0_90_min * uDetectRatio)) &&
+                (g_0_90_max > uDetectThres) && (g_0_90_max > g_45_135_min);
+  bool c_45_135 = (g_45_135_max > (g_45_135_min * uDetectRatio)) &&
+                  (g_45_135_max > uDetectThres) && (g_45_135_max > g_0_90_min);
+  bool c_g_0_90 = g_0_90_max == g_0;
+  bool c_g_45_135 = g_45_135_max == g_45;
+  float f_e_0_90 = (c_0_90 && c_45_135) ? e_0_90 : 1.0;
+  float f_e_45_135 = (c_0_90 && c_45_135) ? e_45_135 : 1.0;
+  float weight_0 = (c_0_90 && c_g_0_90) ? f_e_0_90 : 0.0;
+  float weight_90 = (c_0_90 && !c_g_0_90) ? f_e_0_90 : 0.0;
+  float weight_45 = (c_45_135 && c_g_45_135) ? f_e_45_135 : 0.0;
+  float weight_135 = (c_45_135 && !c_g_45_135) ? f_e_45_135 : 0.0;
+  return vec4(weight_0, weight_90, weight_45, weight_135);
 }
 """
 
-EWA_JS = r"""
-// ---------------- EWA LanczosSharp WebGL2 管理模块 ----------------
-const EWA = (function() {
-  const D = __D__, N = __N__;
+NIS_EDGE_FS = """#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uSrc;
+uniform vec2 uSrcSize;
+""" + NIS_CONFIG_GLSL + NIS_COMMON_GLSL + r"""
+in vec2 vUv;
+layout(location = 0) out vec4 outY;
+layout(location = 1) out vec4 outEdge;
+void main() {
+  ivec2 pos = ivec2(gl_FragCoord.xy);
+  ivec2 hi = ivec2(uSrcSize) - 1;
+  float p[9];
+  for (int y = 0; y < 3; ++y) {
+    for (int x = 0; x < 3; ++x) {
+      ivec2 q = clamp(pos + ivec2(x - 1, y - 1), ivec2(0), hi);
+      p[y * 3 + x] = getY(texelFetch(uSrc, q, 0).rgb);
+    }
+  }
+  outY = vec4(p[4], 0.0, 0.0, 1.0);
+  outEdge = GetEdgeMap(p);
+}
+"""
+
+NIS_SCALE_FS = """#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uSrc;
+uniform sampler2D uY;
+uniform sampler2D uEdge;
+uniform sampler2D uCoefScaler;
+uniform sampler2D uCoefUSM;
+uniform vec2 uSrcSize;
+uniform vec2 uDstSize;
+uniform vec2 uScale;
+in vec2 vUv;
+out vec4 fragColor;
+""" + NIS_CONFIG_GLSL + NIS_COMMON_GLSL + r"""
+float nisCoef(sampler2D bank, int phase, int i) {
+  vec4 v = texelFetch(bank, ivec2(i < 4 ? 0 : 1, phase), 0);
+  return v[i & 3];
+}
+float CalcLTI(float p0, float p1, float p2, float p3, float p4, float p5, int phase) {
+  bool selector = phase <= 32;
+  float sel = selector ? p0 : p3;
+  float a_min = min(min(p1, p2), sel);
+  float a_max = max(max(p1, p2), sel);
+  sel = selector ? p2 : p5;
+  float b_min = min(min(p3, p4), sel);
+  float b_max = max(max(p3, p4), sel);
+  float a_cont = a_max - a_min;
+  float b_cont = b_max - b_min;
+  float cont_ratio = max(a_cont, b_cont) / (min(a_cont, b_cont) + uEps);
+  return (1.0 - clamp((cont_ratio - uMinContrastRatio) * uRatioNorm, 0.0, 1.0)) * uContrastBoost;
+}
+vec4 GetInterpEdgeMap(vec4 edge[4], float fx, float fy) {
+  vec4 h0 = mix(edge[0], edge[1], fx);
+  vec4 h1 = mix(edge[2], edge[3], fx);
+  return mix(h0, h1, fy);
+}
+float EvalPoly6(float pxl[6], int phase) {
+  float y = 0.0;
+  float y_usm = 0.0;
+  for (int i = 0; i < 6; ++i) {
+    y += nisCoef(uCoefScaler, phase, i) * pxl[i];
+    y_usm += nisCoef(uCoefUSM, phase, i) * pxl[i];
+  }
+  float y_scale = 1.0 - clamp((y - uSharpStartY) * uSharpScaleY, 0.0, 1.0);
+  float y_sharpness = y_scale * uSharpStrengthScale + uSharpStrengthMin;
+  y_usm *= y_sharpness;
+  float y_limit = (y_scale * uSharpLimitScale + uSharpLimitMin) * y;
+  y_usm = min(y_limit, max(-y_limit, y_usm));
+  y_usm *= CalcLTI(pxl[0], pxl[1], pxl[2], pxl[3], pxl[4], pxl[5], phase);
+  return y + y_usm;
+}
+float FilterNormal(float p[36], int phase_x, int phase_y) {
+  float h_acc = 0.0;
+  for (int j = 0; j < 6; ++j) {
+    float v_acc = 0.0;
+    for (int i = 0; i < 6; ++i) {
+      v_acc += p[i * 6 + j] * nisCoef(uCoefScaler, phase_y, i);
+    }
+    h_acc += v_acc * nisCoef(uCoefScaler, phase_x, j);
+  }
+  return h_acc;
+}
+float AddDirFilters(float p[36], float fx, float fy, int phase_x, int phase_y, vec4 w) {
+  float f = 0.0;
+  if (w.x > 0.0) {
+    float interp0Deg[6];
+    for (int i = 0; i < 6; ++i) interp0Deg[i] = mix(p[i * 6 + 2], p[i * 6 + 3], fx);
+    f += EvalPoly6(interp0Deg, phase_y) * w.x;
+  }
+  if (w.y > 0.0) {
+    float interp90Deg[6];
+    for (int i = 0; i < 6; ++i) interp90Deg[i] = mix(p[12 + i], p[18 + i], fy);
+    f += EvalPoly6(interp90Deg, phase_x) * w.y;
+  }
+  if (w.z > 0.0) {
+    float phase_b45 = 0.5 + 0.5 * (fx - fy);
+    float temp[7];
+    temp[1] = mix(p[13], p[8], phase_b45);
+    temp[3] = mix(p[20], p[15], phase_b45);
+    temp[5] = mix(p[27], p[22], phase_b45);
+    phase_b45 -= 0.5;
+    float a = phase_b45 >= 0.0 ? p[2] : p[12];
+    float b = phase_b45 >= 0.0 ? p[9] : p[19];
+    float c = phase_b45 >= 0.0 ? p[16] : p[26];
+    float d = phase_b45 >= 0.0 ? p[23] : p[35];
+    temp[0] = mix(p[7], a, abs(phase_b45));
+    temp[2] = mix(p[14], b, abs(phase_b45));
+    temp[4] = mix(p[21], c, abs(phase_b45));
+    temp[6] = mix(p[28], d, abs(phase_b45));
+    float interp45Deg[6];
+    float phase_p45 = fx + fy;
+    int offset = phase_p45 >= 1.0 ? 1 : 0;
+    for (int i = 0; i < 6; ++i) interp45Deg[i] = temp[i + offset];
+    phase_p45 -= float(offset);
+    f += EvalPoly6(interp45Deg, int(phase_p45 * 64.0)) * w.z;
+  }
+  if (w.w > 0.0) {
+    float phase_b135 = 0.5 * (fx + fy);
+    float temp[7];
+    temp[1] = mix(p[19], p[26], phase_b135);
+    temp[3] = mix(p[14], p[21], phase_b135);
+    temp[5] = mix(p[9], p[16], phase_b135);
+    phase_b135 -= 0.5;
+    float a = phase_b135 >= 0.0 ? p[32] : p[18];
+    float b = phase_b135 >= 0.0 ? p[27] : p[13];
+    float c = phase_b135 >= 0.0 ? p[22] : p[8];
+    float d = phase_b135 >= 0.0 ? p[17] : p[3];
+    temp[0] = mix(p[25], a, abs(phase_b135));
+    temp[2] = mix(p[20], b, abs(phase_b135));
+    temp[4] = mix(p[15], c, abs(phase_b135));
+    temp[6] = mix(p[10], d, abs(phase_b135));
+    float interp135Deg[6];
+    float phase_p135 = 1.0 + fx - fy;
+    int offset = phase_p135 >= 1.0 ? 1 : 0;
+    for (int i = 0; i < 6; ++i) interp135Deg[i] = temp[i + offset];
+    phase_p135 -= float(offset);
+    f += EvalPoly6(interp135Deg, int(phase_p135 * 64.0)) * w.w;
+  }
+  return f;
+}
+float LoadY(ivec2 p) {
+  return texelFetch(uY, clamp(p, ivec2(0), ivec2(uSrcSize) - 1), 0).r;
+}
+vec4 LoadEdge(ivec2 p) {
+  return texelFetch(uEdge, clamp(p, ivec2(0), ivec2(uSrcSize) - 1), 0);
+}
+void main() {
+  vec2 src = vUv * uDstSize * uScale - 0.5;
+  vec2 floored = floor(src);
+  ivec2 base = ivec2(floored);
+  vec2 f = src - floored;
+  ivec2 phase = ivec2(f * 64.0);
+  vec4 edge[4];
+  float p[36];
+  for (int y = 0; y < 6; ++y) {
+    for (int x = 0; x < 6; ++x) p[y * 6 + x] = LoadY(base + ivec2(x - 2, y - 2));
+  }
+  for (int y = 0; y < 2; ++y) {
+    for (int x = 0; x < 2; ++x) edge[y * 2 + x] = LoadEdge(base + ivec2(x, y));
+  }
+  vec4 w = GetInterpEdgeMap(edge, f.x, f.y);
+  float baseWeight = 1.0 - w.x - w.y - w.z - w.w;
+  float opY = FilterNormal(p, phase.x, phase.y) * baseWeight;
+  opY += AddDirFilters(p, f.x, f.y, phase.x, phase.y, w);
+  vec4 op = texture(uSrc, (src + 0.5) / uSrcSize);
+  float corr = opY - getY(op.rgb);
+  fragColor = vec4(clamp(op.rgb + corr, 0.0, 1.0), 1.0);
+}
+"""
+
+NIS_JS = r"""
+const NIS = (function() {
+  const D = __D__;
   const canvas = document.createElement('canvas');
   canvas.width = D; canvas.height = D;
   const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: false,
                                          antialias: false, depth: false, stencil: false });
   let ok = !!gl;
-  let program = null, srcTex = null, lutTex = null, vbo = null;
-  let rcasProg = null, midTex = null, midFbo = null;   // +RCAS 锐化（修观感偏暗）
+  let error = ok ? '' : 'WebGL2 unavailable';
+  if (ok && !gl.getExtension('EXT_color_buffer_float')) {
+    ok = false;
+    error = 'EXT_color_buffer_float unavailable';
+  }
   function sh(type, source) {
+    if (!ok) return null;
     const shader = gl.createShader(type);
     gl.shaderSource(shader, source); gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) { ok = false; return null; }
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      ok = false;
+      error = gl.getShaderInfoLog(shader) || 'shader compilation failed';
+      console.error('[nis]', error);
+      return null;
+    }
     return shader;
   }
-  function makeProgram() {
+  function prog(fragment) {
     const p = gl.createProgram();
-    const v = sh(gl.VERTEX_SHADER, FSR_VS_GLSL);
-    const f = sh(gl.FRAGMENT_SHADER, EWA_FS_GLSL);
+    const v = sh(gl.VERTEX_SHADER, GL_VS_GLSL);
+    const f = sh(gl.FRAGMENT_SHADER, fragment);
     if (!v || !f) return null;
     gl.attachShader(p, v); gl.attachShader(p, f); gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { ok = false; return null; }
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      ok = false;
+      error = gl.getProgramInfoLog(p) || 'program link failed';
+      console.error('[nis]', error);
+      return null;
+    }
     return p;
   }
+  function makeTex(w, h, internal, format, type, data, filter) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+  function floats(b64) {
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    return new Float32Array(bytes.buffer);
+  }
+  let pEdge = null, pScale = null, preFbo = null;
+  let srcTex = null, yTex = null, edgeTex = null, coefScaler = null, coefUSM = null;
+  let vbo = null;
   if (ok) {
-    canvas.addEventListener('webglcontextlost', function(e) { e.preventDefault(); ok = false; });
-    program = makeProgram();
-    srcTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, srcTex);
-    // EWA 自己完成全部权重计算，源纹理必须 NEAREST，不能再叠一层硬件线性插值。
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    lutTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, lutTex);
-    const lutBytes = Uint8Array.from(atob(EWA_LUT_B64), c => c.charCodeAt(0));
-    const lut = new Float32Array(lutBytes.buffer);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, N, 1, 0, gl.RED, gl.FLOAT, lut);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    // RCAS 锐化：中间纹理 + 程序（复用 FSR_RCAS，自适应 USM）
-    midTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, midTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, D, D, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    midFbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, midFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, midTex, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    rcasProg = gl.createProgram();
-    const rv = sh(gl.VERTEX_SHADER, FSR_VS_GLSL);
-    const rf = sh(gl.FRAGMENT_SHADER, FSR_RCAS_GLSL);
-    if (rv && rf) {
-      gl.attachShader(rcasProg, rv); gl.attachShader(rcasProg, rf); gl.linkProgram(rcasProg);
+    canvas.addEventListener('webglcontextlost', function(e) {
+      e.preventDefault(); ok = false; error = 'WebGL context lost';
+    });
+    pEdge = prog(NIS_EDGE_FS_GLSL);
+    pScale = prog(NIS_SCALE_FS_GLSL);
+    srcTex = makeTex(2, 2, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, null, gl.LINEAR);
+    yTex = makeTex(D, D, gl.R32F, gl.RED, gl.FLOAT, null, gl.NEAREST);
+    edgeTex = makeTex(D, D, gl.RGBA32F, gl.RGBA, gl.FLOAT, null, gl.NEAREST);
+    coefScaler = makeTex(2, 64, gl.RGBA32F, gl.RGBA, gl.FLOAT,
+                         floats(NIS_COEF_SCALER_B64), gl.NEAREST);
+    coefUSM = makeTex(2, 64, gl.RGBA32F, gl.RGBA, gl.FLOAT,
+                      floats(NIS_COEF_USM_B64), gl.NEAREST);
+    preFbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, preFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, yTex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, edgeTex, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      ok = false;
+      error = 'float framebuffer incomplete';
     }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   }
+  function draw(p) {
+    const loc = gl.getAttribLocation(p, 'aPos');
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function bindTex(unit, texture, p, name) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(gl.getUniformLocation(p, name), unit);
+  }
+  function setConfig(p, w, h) {
+    const sharpness = 0.5;
+    const slider = sharpness - 0.5;
+    const maxScale = slider >= 0 ? 1.25 : 1.75;
+    const minScale = slider >= 0 ? 1.25 : 1.0;
+    const limitScale = slider >= 0 ? 1.25 : 1.0;
+    const strengthMin = Math.max(0, 0.4 + slider * minScale * 1.2);
+    const strengthMax = 1.6 + slider * maxScale * 1.8;
+    const limitMin = Math.max(0.1, 0.14 + slider * limitScale * 0.32);
+    const limitMax = 0.5 + slider * limitScale * 0.6;
+    const values = {
+      uDetectRatio: 2 * 1127 / 1024,
+      uDetectThres: 64 / 1024,
+      uMinContrastRatio: 2,
+      uRatioNorm: 1 / (10 - 2),
+      uContrastBoost: 1,
+      uEps: 1 / 255,
+      uSharpStartY: 0.45,
+      uSharpScaleY: 1 / (0.9 - 0.45),
+      uSharpStrengthMin: strengthMin,
+      uSharpStrengthScale: strengthMax - strengthMin,
+      uSharpLimitMin: limitMin,
+      uSharpLimitScale: limitMax - limitMin
+    };
+    for (const name in values) gl.uniform1f(gl.getUniformLocation(p, name), values[name]);
+    gl.uniform2f(gl.getUniformLocation(p, 'uSrcSize'), w, h);
+    gl.uniform2f(gl.getUniformLocation(p, 'uDstSize'), D, D);
+    gl.uniform2f(gl.getUniformLocation(p, 'uScale'), w / D, h / D);
+  }
   return {
-    get ok() { return ok && !!program && !!rcasProg && !!midFbo; },
+    get ok() { return ok && !!pEdge && !!pScale && !!preFbo; },
+    get error() { return error || 'initialization failed'; },
     render(imgData, w, h) {
-      // 与 FSR 相同：同步 readPixels，绕开离屏 GL canvas 在部分 WebView2 上不呈现的问题。
       if (!this.ok) return null;
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, srcTex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, imgData.data);
-      // pass1: EWA -> midTex
-      gl.bindFramebuffer(gl.FRAMEBUFFER, midFbo);
-      gl.viewport(0, 0, D, D);
-      gl.useProgram(program);
-      gl.uniform1i(gl.getUniformLocation(program, 'uSrc'), 0);
-      gl.uniform2f(gl.getUniformLocation(program, 'uSrcSize'), w, h);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, lutTex);
-      gl.uniform1i(gl.getUniformLocation(program, 'uLut'), 1);
-      let loc = gl.getAttribLocation(program, 'aPos');
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      // pass2: RCAS 锐化 -> 默认帧缓冲（观感与②USM/③FSR 拉平）
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, midTex);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, preFbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(pEdge);
+      bindTex(0, srcTex, pEdge, 'uSrc');
+      setConfig(pEdge, w, h);
+      draw(pEdge);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.useProgram(rcasProg);
-      gl.uniform1i(gl.getUniformLocation(rcasProg, 'uEasu'), 0);
-      gl.uniform2f(gl.getUniformLocation(rcasProg, 'uDstSize'), D, D);
-      loc = gl.getAttribLocation(rcasProg, 'aPos');
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.viewport(0, 0, D, D);
+      gl.useProgram(pScale);
+      bindTex(0, srcTex, pScale, 'uSrc');
+      bindTex(1, yTex, pScale, 'uY');
+      bindTex(2, edgeTex, pScale, 'uEdge');
+      bindTex(3, coefScaler, pScale, 'uCoefScaler');
+      bindTex(4, coefUSM, pScale, 'uCoefUSM');
+      setConfig(pScale, w, h);
+      draw(pScale);
       if (!_rp || _rp.length !== D * D * 4) _rp = new Uint8Array(D * D * 4);
       gl.readPixels(0, 0, D, D, gl.RGBA, gl.UNSIGNED_BYTE, _rp);
       const out = _outImg(), o = out.data;
@@ -1796,14 +2131,14 @@ const EWA = (function() {
     },
     reset() {
       if (!gl) return;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, midFbo);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, preFbo);
       gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
   };
 })();
-try { window.ewa_status(EWA.ok ? 1 : 0); } catch (e) {}
+try { window.nis_status(NIS.ok ? 'ok' : NIS.error); } catch (e) {}
 """
 
 
@@ -1878,308 +2213,20 @@ void main() {
 }
 """
 
-# ------------------------- FSR 1.0 WebGL 着色器（AMD FidelityFX，MIT） -------------------------
-# 来源：agyild 的 mpv GLSL 移植（RGB 版），适配 WebGL2（#version 300 es）。
-# EASU=边缘自适应空间放大，RCAS=对比度自适应锐化；两段式，中间纹理 D×D。
-FSR_VS_GLSL = """#version 300 es
+# ---------------- WebGL2 共用全屏三角形 ----------------
+GL_VS_GLSL = """#version 300 es
 in vec2 aPos;
 out vec2 vUv;
 void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
 """
 
-FSR_EASU_GLSL = """#version 300 es
-precision highp float;
-uniform sampler2D uSrc;
-uniform vec2 uSrcSize;
-in vec2 vUv;
-out vec4 fragColor;
-float APrxLoRcpF1(float a) { return uintBitsToFloat(uint(0x7ef07ebb) - floatBitsToUint(a)); }
-float APrxLoRsqF1(float a) { return uintBitsToFloat(uint(0x5f347d74) - (floatBitsToUint(a) >> uint(1))); }
-vec3 AMin3F3(vec3 x, vec3 y, vec3 z) { return min(x, min(y, z)); }
-vec3 AMax3F3(vec3 x, vec3 y, vec3 z) { return max(x, max(y, z)); }
-void FsrEasuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {
-  vec2 v;
-  v.x = (off.x * dir.x) + (off.y * dir.y);
-  v.y = (off.x * (-dir.y)) + (off.y * dir.x);
-  v *= len;
-  float d2 = v.x * v.x + v.y * v.y;
-  d2 = min(d2, clp);
-  float wB = float(2.0 / 5.0) * d2 + float(-1.0);
-  float wA = lob * d2 + float(-1.0);
-  wB *= wB; wA *= wA;
-  wB = float(25.0 / 16.0) * wB + float(-(25.0 / 16.0 - 1.0));
-  float w = wB * wA;
-  aC += c * w;
-  aW += w;
-}
-void FsrEasuSet(inout vec2 dir, inout float len, vec2 pp,
-                bool biS, bool biT, bool biU, bool biV,
-                float lA, float lB, float lC, float lD, float lE) {
-  float w = 0.0;
-  if (biS) w = (1.0 - pp.x) * (1.0 - pp.y);
-  if (biT) w = pp.x * (1.0 - pp.y);
-  if (biU) w = (1.0 - pp.x) * pp.y;
-  if (biV) w = pp.x * pp.y;
-  float dc = lD - lC, cb = lC - lB;
-  float lenX = max(abs(dc), abs(cb));
-  lenX = APrxLoRcpF1(lenX);
-  float dirX = lD - lB;
-  dir.x += dirX * w;
-  lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
-  lenX *= lenX;
-  len += lenX * w;
-  float ec = lE - lC, ca = lC - lA;
-  float lenY = max(abs(ec), abs(ca));
-  lenY = APrxLoRcpF1(lenY);
-  float dirY = lE - lA;
-  dir.y += dirY * w;
-  lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
-  lenY *= lenY;
-  len += lenY * w;
-}
-void main() {
-  vec2 pp = vUv * uSrcSize - vec2(0.5);
-  vec2 fp = floor(pp);
-  pp -= fp;
-  vec2 inv = 1.0 / uSrcSize;
-  vec3 b = texture(uSrc, (fp + vec2( 0.5, -0.5)) * inv).rgb;
-  vec3 c = texture(uSrc, (fp + vec2( 1.5, -0.5)) * inv).rgb;
-  vec3 e = texture(uSrc, (fp + vec2(-0.5,  0.5)) * inv).rgb;
-  vec3 f = texture(uSrc, (fp + vec2( 0.5,  0.5)) * inv).rgb;
-  vec3 g = texture(uSrc, (fp + vec2( 1.5,  0.5)) * inv).rgb;
-  vec3 h = texture(uSrc, (fp + vec2( 2.5,  0.5)) * inv).rgb;
-  vec3 i = texture(uSrc, (fp + vec2(-0.5,  1.5)) * inv).rgb;
-  vec3 j = texture(uSrc, (fp + vec2( 0.5,  1.5)) * inv).rgb;
-  vec3 k = texture(uSrc, (fp + vec2( 1.5,  1.5)) * inv).rgb;
-  vec3 l = texture(uSrc, (fp + vec2( 2.5,  1.5)) * inv).rgb;
-  vec3 n = texture(uSrc, (fp + vec2( 0.5,  2.5)) * inv).rgb;
-  vec3 o = texture(uSrc, (fp + vec2( 1.5,  2.5)) * inv).rgb;
-  float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
-  float cL = c.b * 0.5 + (c.r * 0.5 + c.g);
-  float iL = i.b * 0.5 + (i.r * 0.5 + i.g);
-  float jL = j.b * 0.5 + (j.r * 0.5 + j.g);
-  float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
-  float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
-  float kL = k.b * 0.5 + (k.r * 0.5 + k.g);
-  float lL = l.b * 0.5 + (l.r * 0.5 + l.g);
-  float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
-  float gL = g.b * 0.5 + (g.r * 0.5 + g.g);
-  float oL = o.b * 0.5 + (o.r * 0.5 + o.g);
-  float nL = n.b * 0.5 + (n.r * 0.5 + n.g);
-  vec2 dir = vec2(0.0);
-  float len = 0.0;
-  FsrEasuSet(dir, len, pp, true,  false, false, false, bL, eL, fL, gL, jL);
-  FsrEasuSet(dir, len, pp, false, true,  false, false, cL, fL, gL, hL, kL);
-  FsrEasuSet(dir, len, pp, false, false, true,  false, fL, iL, jL, kL, nL);
-  FsrEasuSet(dir, len, pp, false, false, false, true,  gL, jL, kL, lL, oL);
-  vec2 dir2 = dir * dir;
-  float dirR = dir2.x + dir2.y;
-  bool zro = dirR < float(1.0 / 32768.0);
-  dirR = APrxLoRsqF1(dirR);
-  dirR = zro ? 1.0 : dirR;
-  dir.x = zro ? 1.0 : dir.x;
-  dir *= vec2(dirR);
-  len = len * 0.5;
-  len *= len;
-  float stretch = (dir.x * dir.x + dir.y * dir.y) * APrxLoRcpF1(max(abs(dir.x), abs(dir.y)));
-  vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
-  float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;
-  float clp = APrxLoRcpF1(lob);
-  vec3 min4 = min(AMin3F3(f, g, j), k);
-  vec3 max4 = max(AMax3F3(f, g, j), k);
-  vec3 aC = vec3(0.0);
-  float aW = 0.0;
-  FsrEasuTap(aC, aW, vec2( 0.0,-1.0) - pp, dir, len2, lob, clp, b);
-  FsrEasuTap(aC, aW, vec2( 1.0,-1.0) - pp, dir, len2, lob, clp, c);
-  FsrEasuTap(aC, aW, vec2(-1.0, 1.0) - pp, dir, len2, lob, clp, i);
-  FsrEasuTap(aC, aW, vec2( 0.0, 1.0) - pp, dir, len2, lob, clp, j);
-  FsrEasuTap(aC, aW, vec2( 0.0, 0.0) - pp, dir, len2, lob, clp, f);
-  FsrEasuTap(aC, aW, vec2(-1.0, 0.0) - pp, dir, len2, lob, clp, e);
-  FsrEasuTap(aC, aW, vec2( 1.0, 1.0) - pp, dir, len2, lob, clp, k);
-  FsrEasuTap(aC, aW, vec2( 2.0, 1.0) - pp, dir, len2, lob, clp, l);
-  FsrEasuTap(aC, aW, vec2( 2.0, 0.0) - pp, dir, len2, lob, clp, h);
-  FsrEasuTap(aC, aW, vec2( 1.0, 0.0) - pp, dir, len2, lob, clp, g);
-  FsrEasuTap(aC, aW, vec2( 1.0, 2.0) - pp, dir, len2, lob, clp, o);
-  FsrEasuTap(aC, aW, vec2( 0.0, 2.0) - pp, dir, len2, lob, clp, n);
-  fragColor = vec4(min(max4, max(min4, aC * (1.0 / aW))), 1.0);
-}
-"""
-
-FSR_RCAS_GLSL = """#version 300 es
-precision highp float;
-uniform sampler2D uEasu;
-uniform vec2 uDstSize;
-in vec2 vUv;
-out vec4 fragColor;
-#define SHARPNESS 0.2
-#define FSR_RCAS_LIMIT (0.25 - (1.0 / 16.0))
-float APrxMedRcpF1(float a) {
-  float b = uintBitsToFloat(uint(0x7ef19fff) - floatBitsToUint(a));
-  return b * (-b * a + 2.0);
-}
-float AMax3F1(float x, float y, float z) { return max(x, max(y, z)); }
-float AMin3F1(float x, float y, float z) { return min(x, min(y, z)); }
-void main() {
-  vec2 inv = 1.0 / uDstSize;
-  vec3 b = texture(uEasu, vUv + vec2( 0.0, -1.0) * inv).rgb;
-  vec3 d = texture(uEasu, vUv + vec2(-1.0,  0.0) * inv).rgb;
-  vec3 e = texture(uEasu, vUv).rgb;
-  vec3 f = texture(uEasu, vUv + vec2( 1.0,  0.0) * inv).rgb;
-  vec3 h = texture(uEasu, vUv + vec2( 0.0,  1.0) * inv).rgb;
-  float bR = b.r, bG = b.g, bB = b.b;
-  float dR = d.r, dG = d.g, dB = d.b;
-  float eR = e.r, eG = e.g, eB = e.b;
-  float fR = f.r, fG = f.g, fB = f.b;
-  float hR = h.r, hG = h.g, hB = h.b;
-  float mn4R = min(AMin3F1(bR, dR, fR), hR);
-  float mn4G = min(AMin3F1(bG, dG, fG), hG);
-  float mn4B = min(AMin3F1(bB, dB, fB), hB);
-  float mx4R = max(AMax3F1(bR, dR, fR), hR);
-  float mx4G = max(AMax3F1(bG, dG, fG), hG);
-  float mx4B = max(AMax3F1(bB, dB, fB), hB);
-  vec2 peakC = vec2(1.0, -4.0);
-  float hitMinR = min(mn4R, eR) * (1.0 / (4.0 * mx4R));
-  float hitMinG = min(mn4G, eG) * (1.0 / (4.0 * mx4G));
-  float hitMinB = min(mn4B, eB) * (1.0 / (4.0 * mx4B));
-  float hitMaxR = (peakC.x - max(mx4R, eR)) * (1.0 / (4.0 * mn4R + peakC.y));
-  float hitMaxG = (peakC.x - max(mx4G, eG)) * (1.0 / (4.0 * mn4G + peakC.y));
-  float hitMaxB = (peakC.x - max(mx4B, eB)) * (1.0 / (4.0 * mn4B + peakC.y));
-  float lobeR = max(-hitMinR, hitMaxR);
-  float lobeG = max(-hitMinG, hitMaxG);
-  float lobeB = max(-hitMinB, hitMaxB);
-  float lobe = max(float(-FSR_RCAS_LIMIT), min(AMax3F1(lobeR, lobeG, lobeB), 0.0)) * exp2(-max(float(SHARPNESS), 0.0));
-  float bL = bB * 0.5 + (bR * 0.5 + bG);
-  float dL = dB * 0.5 + (dR * 0.5 + dG);
-  float eL = eB * 0.5 + (eR * 0.5 + eG);
-  float fL = fB * 0.5 + (fR * 0.5 + fG);
-  float hL = hB * 0.5 + (hR * 0.5 + hG);
-  float nz = 0.25 * bL + 0.25 * dL + 0.25 * fL + 0.25 * hL - eL;
-  nz = clamp(abs(nz) * APrxMedRcpF1(AMax3F1(AMax3F1(bL, dL, eL), fL, hL) - AMin3F1(AMin3F1(bL, dL, eL), fL, hL)), 0.0, 1.0);
-  nz = -0.5 * nz + 1.0;
-  lobe *= nz;
-  float rcpL = APrxMedRcpF1(4.0 * lobe + 1.0);
-  fragColor = vec4((lobe * bR + lobe * dR + lobe * hR + lobe * fR + eR) * rcpL,
-                   (lobe * bG + lobe * dG + lobe * hG + lobe * fG + eG) * rcpL,
-                   (lobe * bB + lobe * dB + lobe * hB + lobe * fB + eB) * rcpL, 1.0);
-}
-"""
-
-FSR_JS = r"""
-
-// ------------------------- FSR 1.0 WebGL 管理模块 -------------------------
+GLZ_JS = r"""
 let _rp = null, _outD = null;
 function _outImg() {
   if (!_outD) _outD = new ImageData(D, D);
   return _outD;
 }
-const FSR = (function() {
-  const D = __D__;
-  const canvas = document.createElement('canvas');
-  canvas.width = D; canvas.height = D;
-  const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: false,
-                                         antialias: false, depth: false, stencil: false });
-  let ok = !!gl;
-  let easuProg = null, rcasProg = null, srcTex = null, easuTex = null, easuFbo = null;
-  function sh(type, src) {
-    const shd = gl.createShader(type);
-    gl.shaderSource(shd, src); gl.compileShader(shd);
-    if (!gl.getShaderParameter(shd, gl.COMPILE_STATUS)) { ok = false; return null; }
-    return shd;
-  }
-  function prog(fsSrc) {
-    const p = gl.createProgram();
-    const v = sh(gl.VERTEX_SHADER, FSR_VS_GLSL);
-    const f = sh(gl.FRAGMENT_SHADER, fsSrc);
-    if (!v || !f) return null;
-    gl.attachShader(p, v); gl.attachShader(p, f); gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { ok = false; return null; }
-    return p;
-  }
-  let vbo = null;
-  if (ok) {
-    canvas.addEventListener('webglcontextlost', function(e) { e.preventDefault(); ok = false; });
-    easuProg = prog(FSR_EASU_GLSL);
-    rcasProg = prog(FSR_RCAS_GLSL);
-    srcTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, srcTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    easuTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, easuTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, D, D, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    easuFbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, easuFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, easuTex, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    vbo = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  }
-  function drawTri(p) {
-    const loc = gl.getAttribLocation(p, 'aPos');
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-  }
-  return {
-    get ok() { return ok && !!easuProg && !!rcasProg; },
-    canvas: canvas,
-    render(imgData, w, h) {
-      // 两段着色器 + 同步 readPixels 回读。不用 drawImage(glCanvas)：
-      // 离屏 GL canvas 的呈现语义在部分 WebView2 上会静默不刷新（画面冻结但 JS 正常）。
-      if (!this.ok) return null;
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      gl.bindTexture(gl.TEXTURE_2D, srcTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, imgData.data);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, easuFbo);   // pass1: EASU -> easuTex
-      gl.viewport(0, 0, D, D);
-      gl.useProgram(easuProg);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, srcTex);
-      gl.uniform1i(gl.getUniformLocation(easuProg, 'uSrc'), 0);
-      gl.uniform2f(gl.getUniformLocation(easuProg, 'uSrcSize'), w, h);
-      drawTri(easuProg);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);    // pass2: RCAS -> canvas
-      gl.viewport(0, 0, D, D);
-      gl.useProgram(rcasProg);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, easuTex);
-      gl.uniform1i(gl.getUniformLocation(rcasProg, 'uEasu'), 0);
-      gl.uniform2f(gl.getUniformLocation(rcasProg, 'uDstSize'), D, D);
-      drawTri(rcasProg);
-      if (!_rp || _rp.length !== D * D * 4) _rp = new Uint8Array(D * D * 4);
-      gl.readPixels(0, 0, D, D, gl.RGBA, gl.UNSIGNED_BYTE, _rp);
-      const out = _outImg();
-      const o = out.data;
-      for (let y = 0; y < D; y++) {          // readPixels 是 bottom-up，翻回 top-down
-        const sp = (D - 1 - y) * D * 4;
-        o.set(_rp.subarray(sp, sp + D * 4), y * D * 4);
-      }
-      return out;
-    },
-    reset() {   // 模式切换时清空中间纹理与输出，杜绝残留/花屏
-      if (!gl) return;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, easuFbo);
-      gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-    }
-  };
-})();
-try { window.fsr_status(FSR.ok ? 1 : 0); } catch (e) {}
-"""
-
-
-
-GLZ_JS = r"""
-// ---------------- GL-Lanczos 管理模块（PIL LANCZOS+USM 的 WebGL 复刻，5 pass）----------------
+// ---------------- GL-Lanczos 管理模块（PIL LANCZOS+USM 的 WebGL 复刻，4 pass）----------------
 const GLZ = (function() {
   const D = __D__;
   const canvas = document.createElement('canvas');
@@ -2199,7 +2246,7 @@ const GLZ = (function() {
   }
   function prog(fs) {
     const p = gl.createProgram();
-    const v = sh(gl.VERTEX_SHADER, FSR_VS_GLSL);
+    const v = sh(gl.VERTEX_SHADER, GL_VS_GLSL);
     const f = sh(gl.FRAGMENT_SHADER, fs);
     if (!v || !f) return null;
     gl.attachShader(p, v); gl.attachShader(p, f); gl.linkProgram(p);
@@ -2315,14 +2362,14 @@ html, body {{ margin:0; width:100%; height:100%; background:transparent; overflo
 </style></head><body>
 <div id="lens"><canvas id="view" width="{d}" height="{d}"></canvas></div>
 <script>
-const FSR_VS_GLSL = {fsr_vs};
-const FSR_EASU_GLSL = {fsr_easu};
-const FSR_RCAS_GLSL = {fsr_rcas};
-const EWA_FS_GLSL = {ewa_fs};
-const EWA_LUT_B64 = {ewa_lut};
+const GL_VS_GLSL = {gl_vs};
 const GLZ_LANCZOS_FS = {glz_lanczos};
 const GLZ_GAUSS_FS = {glz_gauss};
 const GLZ_USM_FS = {glz_usm};
+const NIS_EDGE_FS_GLSL = {nis_edge};
+const NIS_SCALE_FS_GLSL = {nis_scale};
+const NIS_COEF_SCALER_B64 = {nis_coef_scaler};
+const NIS_COEF_USM_B64 = {nis_coef_usm};
 const D = {d};   // 固定为窗口尺寸，不再随滚轮变（直径用 CSS transform 缩放，窗口几何不动）
 const src = document.createElement('canvas');   // 原始尺寸离屏画布
 const srcCtx = src.getContext('2d');
@@ -2331,9 +2378,8 @@ let lastId = 0;
 function setScale(s) {{                 // 滚轮调直径=缩放整个镜头（内容+边框一体），
   document.getElementById('lens').style.transform = 'scale(' + s + ')';
 }}
-{fsr_js}
-{ewa_js}
 {glz_js}
+{nis_js}
 let markerMode = '{marker}';   // cross=红十；cursor/none=抓图帧中的真实光标
 function setMarker(m) {{ markerMode = m; drawSrc(src); }}
 function circleCenter() {{            // 可见圆（lens 元素）的真实屏幕中心，反算回 canvas 坐标。
@@ -2370,9 +2416,10 @@ function getImg(w, h) {{   // ImageData 复用：每帧 new ImageData 是 GC 压
 }}
 function routeFrameImg(id, img, w, h) {{
   let out = null;
-  if (lastSc === 'fsr' && FSR.ok) out = FSR.render(img, w, h);
-  if (lastSc === 'ewa' && EWA.ok) out = EWA.render(img, w, h);
   if (lastSc === 'gllanczos' && GLZ.ok) out = GLZ.render(img, w, h);
+  if (lastSc === 'nis' && NIS.ok) out = NIS.render(img, w, h);
+  if (!out && lastSc !== 'gllanczos' && GLZ.ok) out = GLZ.render(img, w, h);
+  if (!out && lastSc !== 'nis' && NIS.ok) out = NIS.render(img, w, h);
   if (out) {{
     if (src.width !== D || src.height !== D) {{ src.width = D; src.height = D; }}
     srcCtx.putImageData(out, 0, 0);   // 同步回读结果，不依赖 GL canvas 呈现
@@ -2387,7 +2434,7 @@ function onFrame(id, mode, b64, w, h, sc) {{
   if (id < lastId) return;   // 异步解压完成点仍用 <：当前帧完成时 lastId 已等于 id
   lastId = id;
   if (sc !== lastSc) {{
-    if (lastSc !== null) {{ FSR.reset(); EWA.reset(); GLZ.reset(); src.width = 1; src.height = 1; }}
+    if (lastSc !== null) {{ GLZ.reset(); NIS.reset(); src.width = 1; src.height = 1; }}
     lastSc = sc;
   }}
   if (mode === 'deflate') {{                    // zlib L1：原生 DecompressionStream 解压
@@ -2470,20 +2517,16 @@ function setBorder(w, style, color) {{
 </script></body></html>""".format(d=DMAX, bw=cfg["border_width"], marker=cfg["marker"],
                                    scale=cfg["diameter"] / DMAX,
                                    bs=cfg["border_style"], bc=cfg["border_color"],
-                                   fsr_vs=json.dumps(FSR_VS_GLSL), fsr_easu=json.dumps(FSR_EASU_GLSL),
-                                   fsr_rcas=json.dumps(FSR_RCAS_GLSL),
-                                   ewa_fs=json.dumps(
-                                       EWA_FS_GLSL.replace("__EWA_RADIUS__", repr(EWA_RADIUS))
-                                       .replace("__EWA_RADIUS_CUTOFF__", repr(EWA_RADIUS_CUTOFF))
-                                       .replace("__EWA_LUT_SIZE__", str(float(EWA_LUT_SIZE)))),
-                                   ewa_lut=json.dumps(EWA_LUT_B64),
-                                   fsr_js=FSR_JS.replace("__D__", str(DMAX)),
-                                   ewa_js=EWA_JS.replace("__D__", str(DMAX))
-                                   .replace("__N__", str(EWA_LUT_SIZE)),
+                                   gl_vs=json.dumps(GL_VS_GLSL),
                                    glz_lanczos=json.dumps(GLZ_LANCZOS_FS),
                                    glz_gauss=json.dumps(GLZ_GAUSS_FS),
                                    glz_usm=json.dumps(GLZ_USM_FS),
-                                   glz_js=GLZ_JS.replace("__D__", str(DMAX)))
+                                   glz_js=GLZ_JS.replace("__D__", str(DMAX)),
+                                   nis_edge=json.dumps(NIS_EDGE_FS),
+                                   nis_scale=json.dumps(NIS_SCALE_FS),
+                                   nis_coef_scaler=json.dumps(NIS_COEF_SCALER_B64),
+                                   nis_coef_usm=json.dumps(NIS_COEF_USM_B64),
+                                   nis_js=NIS_JS.replace("__D__", str(DMAX)))
 
 # ------------------------- 主程序 -------------------------
 def main():
@@ -2510,23 +2553,87 @@ def main():
     prev_frame = None          # 上一帧副本，供哨兵随机化对比
     hot_blocks = {}            # 变化热度 {块索引: 热度}：热区多投采样点，冷却衰减
     hot_grid = [0]             # 上次哨兵 grid（块布局变则热度表失效）
-    system_cursor_saved = [None]
+    system_cursor_hidden = False
+    transparent_cursor = None
+    system_cursor_error_reported = False
+    renderer_available = {"gllanczos": False, "nis": False}
+    renderer_reported = set()
 
-    def hide_system_cursor(hide):
+    def scale_order():
+        order = [name for name in ("gllanczos", "nis") if renderer_available[name]]
+        return order or ["js"]
+
+    def reconcile_scale():
+        if len(renderer_reported) < 2:
+            return
+        order = scale_order()
+        if CFG["scale"] not in order:
+            CFG["scale"] = order[0]
+            frame_evt.set()
+            print(f"[scale] 自动选择 {CFG['scale']}", flush=True)
+
+    def hide_system_cursor(hide, scheme_changed=False):
+        nonlocal system_cursor_hidden, transparent_cursor, system_cursor_error_reported
+        if hide and system_cursor_hidden and not scheme_changed:
+            # 控制面板可能先重载旧方案，注册表签名尚未变化；当前角色每轮重断言透明。
+            ci = CURSORINFO()
+            ci.cbSize = ctypes.sizeof(CURSORINFO)
+            if user32.GetCursorInfo(ctypes.byref(ci)):
+                for cursor_id in SYSTEM_CURSOR_IDS:
+                    if user32.LoadCursorW(None, wt.LPCWSTR(cursor_id)) == ci.hCursor:
+                        copy = user32.CopyIcon(transparent_cursor)
+                        if copy:
+                            user32.SetSystemCursor(copy, cursor_id)
+                        break
+            return
+        if hide == system_cursor_hidden and not (hide and scheme_changed):
+            return
         if hide:
-            if system_cursor_saved[0] is None:
-                system_cursor_saved[0] = user32.GetCursor()
-            # 某些点击穿透路径不受 ShowCursor 控制；每拍覆盖真实指针形状。
-            user32.SetCursor(None)
-        elif system_cursor_saved[0]:
-            user32.SetCursor(system_cursor_saved[0])
-            system_cursor_saved[0] = None
+            if scheme_changed:
+                system_cursor_hidden = False
+            else:
+                cursor_ctx.preload_system_cursors()
+            if transparent_cursor is None:
+                and_bits = (wt.BYTE * 128)(*([0xFF] * 128))
+                xor_bits = (wt.BYTE * 128)()
+                transparent_cursor = user32.CreateCursor(
+                    None, 0, 0, 32, 32, ctypes.byref(and_bits), ctypes.byref(xor_bits))
+            if transparent_cursor:
+                def replace_cursor(cursor_id):
+                    copy = user32.CopyIcon(transparent_cursor)
+                    return bool(copy and user32.SetSystemCursor(copy, cursor_id))
+
+                if scheme_changed:
+                    replaced = cursor_ctx.reload_system_cursors(replace_cursor)
+                else:
+                    replaced = True
+                    for cursor_id in SYSTEM_CURSOR_IDS:
+                        if not replace_cursor(cursor_id):
+                            replaced = False
+                            break
+                if replaced:
+                    system_cursor_hidden = True
+                    system_cursor_error_reported = False
+                    print("[cursor] 系统真实指针=隐藏", flush=True)
+                    return
+            user32.SystemParametersInfoW(0x0057, 0, None, 0)
+            if not system_cursor_error_reported:
+                system_cursor_error_reported = True
+                print("[cursor] 透明系统光标创建失败", flush=True)
+            return
+        if user32.SystemParametersInfoW(0x0057, 0, None, 0):
+            system_cursor_hidden = False
+            system_cursor_error_reported = False
+            print("[cursor] 系统真实指针=显示", flush=True)
+        elif not system_cursor_error_reported:
+            system_cursor_error_reported = True
+            print("[cursor] 恢复系统光标失败", flush=True)
 
     print(f"livezoom v{__version__}  (Ctrl+Alt+H 显示/隐藏, Ctrl+Alt+M PPT全屏唤醒, "
           f"fps={CFG['fps']})", flush=True)
 
     cursor_ctx = CursorCtx()               # 唯一光标合成点，定时刷新动画图像
-    wgc = WGCapture()                      # 全帧纯桌面；真实光标仅由 JS 独立层绘制
+    wgc = WGCapture()                      # 全帧纯桌面；真实光标仅由 CursorCtx 合成
     print(f"[capture] WGC 可用={wgc.ok}", flush=True)
 
     win = FramelessWindow(
@@ -2599,24 +2706,19 @@ def main():
 
     win.bridge.expose(_set_zoom, name="set_zoom")
     win.bridge.expose(lambda d: resize_lens(CFG["diameter"] + int(d) * 20), name="wheel_resize")
-    _fsr_reported = [False]
-    def _fsr_status(ok):
-        if not _fsr_reported[0]:
-            _fsr_reported[0] = True
-            print(f"[fsr] WebGL2 可用={bool(ok)}", flush=True)
-    win.bridge.expose(_fsr_status, name="fsr_status")
-    _ewa_reported = [False]
-    def _ewa_status(ok):
-        if not _ewa_reported[0]:
-            _ewa_reported[0] = True
-            print(f"[ewa] WebGL2 可用={bool(ok)}", flush=True)
-    win.bridge.expose(_ewa_status, name="ewa_status")
-    _glz_reported = [False]
+    def _renderer_status(name, ok):
+        renderer_available[name] = bool(ok)
+        renderer_reported.add(name)
+        reconcile_scale()
+
     def _glz_status(ok):
-        if not _glz_reported[0]:
-            _glz_reported[0] = True
-            print(f"[glz] WebGL2 可用={bool(ok)}", flush=True)
+        print(f"[glz] WebGL2 可用={bool(ok)}", flush=True)
+        _renderer_status("gllanczos", ok)
     win.bridge.expose(_glz_status, name="glz_status")
+    def _nis_status(status):
+        print(f"[nis] {status}", flush=True)
+        _renderer_status("nis", status == "ok")
+    win.bridge.expose(_nis_status, name="nis_status")
     win.bridge.expose(_zoom_by, name="zoom_by")
     drag_off = [0, 0]   # 拖动起点：鼠标屏幕坐标 - 窗口左上角
 
@@ -2676,11 +2778,11 @@ def main():
                   user32.GetCursorPos(ctypes.byref(cur))
                   lr = wt.RECT()
                   user32.GetWindowRect(get_host(), ctypes.byref(lr))
-                  rcx, rcy = (lr.left + lr.right) / 2, (lr.top + lr.bottom) / 2
-                  radius = CFG["diameter"] / 2
-                  inside_lens = ((cur.x - rcx) ** 2 + (cur.y - rcy) ** 2) <= radius ** 2
-                  hide_system_cursor(inside_lens and
-                                     (CFG["show_cursor"] or CFG["marker"] == "cross"))
+                  inside_lens = point_in_lens(cur.x, cur.y, lr, CFG["diameter"])
+                  should_hide = (CFG["hide_system_cursor"] and inside_lens and
+                                 (CFG["show_cursor"] or CFG["marker"] == "cross"))
+                  scheme_changed = cursor_ctx.poll_scheme(0.01 if system_cursor_hidden else 0.25)
+                  hide_system_cursor(should_hide, scheme_changed)
                   virtual_x, virtual_y = (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77))
                   virtual_w, virtual_h = (user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))
                   x = clamp(cur.x - w // 2, virtual_x, virtual_x + virtual_w - w)
@@ -2909,8 +3011,8 @@ def main():
             CFG["encode"] = "raw" if CFG["encode"] == "deflate" else "deflate"
             print(f"[encode] mode={CFG['encode']}", flush=True)
         elif cmd == ID_TRAY_SCALE:
-            order = ["js", "gllanczos", "fsr", "ewa"]
-            cur = CFG["scale"] if CFG["scale"] in order else "js"
+            order = scale_order()
+            cur = CFG["scale"] if CFG["scale"] in order else order[0]
             CFG["scale"] = order[(order.index(cur) + 1) % len(order)]
             frame_evt.set()   # 立即补帧，切换瞬间不留旧档画面
             print(f"[scale] {CFG['scale']}", flush=True)
@@ -2922,6 +3024,11 @@ def main():
             CFG["show_cursor"] = not CFG["show_cursor"]
             frame_evt.set()
             print(f"[cursor] show={CFG['show_cursor']}", flush=True)
+        elif cmd == ID_TRAY_HIDE_CURSOR:
+            CFG["hide_system_cursor"] = not CFG["hide_system_cursor"]
+            if not CFG["hide_system_cursor"]:
+                hide_system_cursor(False)
+            print(f"[cursor] hide-system={CFG['hide_system_cursor']}", flush=True)
         elif cmd == ID_TRAY_EXCLUDE:
             # 只在用户切换选项时改变 WDA；录屏可见期间由背景过滤承担自捕获防护。
             wda_state[0] = not wda_state[0]
@@ -2930,6 +3037,18 @@ def main():
             CFG["exclude_from_capture"] = wda_state[0]
             print(f"[lens] exclude-from-capture → {wda_state[0]}",
                   flush=True)
+        elif cmd == ID_TRAY_BORDER:
+            requested = not CFG["capture_border"]
+            try:
+                actual = wgc.set_border_required(requested)
+            except _NATIVE_ERRORS as e:
+                print(f"[capture] 屏幕采集黄边切换失败: {e}", flush=True)
+            else:
+                CFG["capture_border"] = requested if actual is None else actual
+                print(f"[capture] 屏幕采集黄边={'开启' if CFG['capture_border'] else '关闭'}"
+                      f"{'（采集尚未就绪，将在启动时应用）' if actual is None else ''}", flush=True)
+                if actual is not None and actual != requested:
+                    print("[capture] 系统策略保留了黄边，请求值未生效", flush=True)
         elif cmd == ID_TRAY_WAKE:
             on_hotkey(False)   # 与 Ctrl+Alt+M 等价：PPT 全屏期间临时唤醒
         elif cmd == ID_TRAY_MARKER:
@@ -2961,9 +3080,9 @@ def main():
                     label += f"（auto→{enc_state['mode']}）"
                 user32.AppendMenuW(menu, flag, ID_TRAY_ENC, label)
                 scale_names = {
-                    "js": "JS 平滑（WebGL 不可用时的回退）",
+                    "js": "JS 平滑（自动回退）",
                     "gllanczos": "GL-Lanczos+USM（默认）",
-                    "fsr": "FSR 1.0（WebGL）", "ewa": "EWA LanczosSharp（Jinc，高负载）",
+                    "nis": "NVIDIA NIS（实验，1～3x）",
                 }
                 user32.AppendMenuW(menu, 0x0000, ID_TRAY_SCALE,
                                    "放大算法：" + scale_names.get(CFG["scale"], CFG["scale"])
@@ -2972,9 +3091,14 @@ def main():
                 user32.AppendMenuW(menu, flag, ID_TRAY_SMOOTH, "平滑放大")
                 flag = 0x0008 if CFG["show_cursor"] else 0x0000
                 user32.AppendMenuW(menu, flag, ID_TRAY_CURSOR, "显示居中鼠标指针")
+                flag = 0x0008 if CFG["hide_system_cursor"] else 0x0000
+                user32.AppendMenuW(menu, flag, ID_TRAY_HIDE_CURSOR,
+                                   "进入圆形区域时隐藏系统真实指针")
                 flag = 0x0008 if wda_state[0] else 0x0000
                 user32.AppendMenuW(menu, flag, ID_TRAY_EXCLUDE,
                                    "对录屏软件隐身（EV/OBS 拍不到放大镜）")
+                flag = 0x0008 if CFG["capture_border"] else 0x0000
+                user32.AppendMenuW(menu, flag, ID_TRAY_BORDER, "屏幕四周黄色采集边框")
                 marker_names = {"cross": "红十", "cursor": "居中鼠标指针", "none": "无"}
                 user32.AppendMenuW(menu, 0x0000, ID_TRAY_MARKER,
                                    "中心标记：" + marker_names.get(CFG["marker"], "居中鼠标指针")
@@ -3074,6 +3198,8 @@ def main():
         for _t in threads:
             _t.join(timeout=2.0)   # 隐藏期单轮 sleep 可达 low_interval，超时留余量
         hide_system_cursor(False)
+        if transparent_cursor:
+            user32.DestroyCursor(transparent_cursor)
         cursor_ctx.close()
         wgc.close()
         kernel32.SetConsoleCtrlHandler(ctypes.cast(_ctrl_cb, ctypes.c_void_p), False)
