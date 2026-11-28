@@ -14,7 +14,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.27.6"
+__version__ = "0.28.0"
 
 import base64
 import ctypes
@@ -279,7 +279,8 @@ DMAX = 600                     # 窗口物理尺寸（固定不变）；可见�
 
 CFG = {
     "diameter": 300,            # 圆形直径或矩形宽度（物理像素）：150~600，经 transform 缩放实现
-    "shape": "circle",          # circle=圆形 | rectangle=16:9 矩形
+    "rect_height": None,         # 矩形高度；None=按宽度使用默认 16:9，右键拖动后保存独立高度
+    "shape": "circle",          # circle=圆形 | rectangle=矩形（默认 16:9，可独立调整宽高）
     "zoom": 2.0,                # 放大倍数
     "border_width": 3,          # 0 = 无边框
     "border_color": "#FF3B30",  # 边框颜色
@@ -306,7 +307,7 @@ CFG = {
 
     "marker": "cursor",           # cursor=当前坐标合成真实光标（含动画）| cross=红十 | none=无
     "show_cursor": True,          # 当前坐标单次合成真实光标；截图不含原生光标
-    "hide_system_cursor": False,  # 进入可见区域时隐藏系统真实指针；放大画面内的光标不受影响
+    "hide_system_cursor": True,   # 默认进入可见区域时隐藏系统真实指针；放大画面内的光标不受影响
 }
 DRAG_VK = 0x12                  # 按住临时取消穿透以便拖动：0x12=Alt 0x11=Ctrl 0x10=Shift 0x14=CapsLock
 _DRAG_KEY_ALIASES = {           # LL 钩子通常报告左右键，而非通用修饰键
@@ -1818,32 +1819,34 @@ def clamp(v, lo, hi):
     return lo if v < lo else hi if v > hi else v
 
 
-def lens_dimensions(diameter, shape="circle"):
-    """返回可见区域的物理像素尺寸；矩形以 width 为尺寸参数并固定为 16:9。"""
+def lens_dimensions(diameter, shape="circle", rect_height=None):
+    """返回可见区域的物理像素尺寸；矩形高度未指定时默认按 16:9 计算。"""
     d = clamp(int(diameter), DMIN, DMAX)
     if shape == "rectangle":
-        return d, max(1, round(d * 9 / 16))
+        if rect_height is None:
+            return d, max(1, round(d * 9 / 16))
+        return d, clamp(int(rect_height), 1, DMAX)
     return d, d
 
 
-def point_in_lens(x, y, rect, diameter, shape="circle"):
+def point_in_lens(x, y, rect, diameter, shape="circle", rect_height=None):
     """系统指针隐藏和恢复共用的可见区域命中测试，不使用宿主透明方窗。"""
     cx = (rect.left + rect.right) / 2
     cy = (rect.top + rect.bottom) / 2
-    width, height = lens_dimensions(diameter, shape)
+    width, height = lens_dimensions(diameter, shape, rect_height)
     if shape == "rectangle":
         return abs(x - cx) <= width / 2 and abs(y - cy) <= height / 2
     radius = width / 2
     return (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2
 
 
-def lens_window_drag_limits(vx, vy, vw, vh, diameter, shape="circle"):
+def lens_window_drag_limits(vx, vy, vw, vh, diameter, shape="circle", rect_height=None):
     """返回宿主窗口可拖到的 (min_x, min_y, max_x, max_y)。
 
     transform 以窗口中心缩放，可见区域四周留有透明边距。
     钳制可见区域而不是整个固定宿主窗口，透明区仍能探出屏幕。
     """
-    width, height = lens_dimensions(diameter, shape)
+    width, height = lens_dimensions(diameter, shape, rect_height)
     margin_x = (DMAX - width) // 2
     margin_y = (DMAX - height) // 2
     return (vx - margin_x, vy - margin_y,
@@ -2595,7 +2598,9 @@ try { window.glz_status(GLZ.ok ? 1 : 0); } catch (e) {}
 
 # ------------------------- 页面 -------------------------
 def page_html(cfg):
-    shape_height = "56.25%" if cfg.get("shape") == "rectangle" else "100%"
+    lens_w, lens_h = lens_dimensions(
+        cfg["diameter"], cfg.get("shape", "circle"), cfg.get("rect_height"))
+    shape_height = f"{lens_h / lens_w * 100:.12g}%"
     shape_radius = "0" if cfg.get("shape") == "rectangle" else "50%"
     return """<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 html, body {{ margin:0; width:100%; height:100%; background:transparent; overflow:hidden; }}
@@ -2618,18 +2623,20 @@ const NIS_SCALE_FS_GLSL = {nis_scale};
 const NIS_COEF_SCALER_B64 = {nis_coef_scaler};
 const NIS_COEF_USM_B64 = {nis_coef_usm};
 const D = {d};   // 固定为窗口尺寸，不再随滚轮变（直径用 CSS transform 缩放，窗口几何不动）
+let lensShape = {shape};
 const src = document.createElement('canvas');   // 原始尺寸离屏画布
 const srcCtx = src.getContext('2d');
 const ctx = document.getElementById('view').getContext('2d');
 let lastId = 0;
-function setScale(s) {{                 // 滚轮缩放整个镜头（内容+边框一体），矩形始终保持 16:9
-  document.getElementById('lens').style.transform = 'scale(' + s + ')';
-}}
-function setShape(shape) {{
+function setSize(width, height, shape) {{
   const lens = document.getElementById('lens');
-  const rectangle = shape === 'rectangle';
-  lens.style.height = rectangle ? '56.25%' : '100%';
-  lens.style.borderRadius = rectangle ? '0' : '50%';
+  lens.style.transform = 'scale(' + width / D + ')';
+  lens.style.height = shape === 'rectangle' ? height / width * 100 + '%' : '100%';
+}}
+function setShape(shape, width, height) {{
+  lensShape = shape;
+  setSize(width, height, shape);
+  document.getElementById('lens').style.borderRadius = shape === 'rectangle' ? '0' : '50%';
 }}
 {glz_js}
 {nis_js}
@@ -2721,19 +2728,19 @@ function setBorder(w, style, color) {{
   document.getElementById('lens').style.border =
     w > 0 ? w + 'px ' + style + ' ' + color : 'none';
 }}
-// ---- Alt 交互：滚轮调可见区域尺寸（150~600），右键上下拖调放大倍数（1.0x~3.0x）----
+// ---- Alt 交互：滚轮调倍数；右键调圆形直径或矩形独立宽高；左键拖动窗口 ----
 (function() {{
   const lens = document.getElementById('lens');
   lens.addEventListener('wheel', function(e) {{
     if (!e.altKey) return;
     e.preventDefault();
-    window.wheel_resize(e.deltaY > 0 ? -1 : 1);   // 上滚=变大
+    window.zoom_by(e.deltaY > 0 ? -0.25 : 0.25);   // 上滚=放大
   }}, {{passive: false}});
-  let rmb = null, drag = null;   // 右键=调倍数；左键(Alt)=拖动窗口（自实现，绕过系统边缘钳制/吸附）
+  let rmb = null, drag = null;
   lens.addEventListener('pointerdown', function(e) {{
     if (!e.altKey) return;
     if (e.button === 2) {{
-      rmb = {{y: e.clientY, acc: 0}};
+      rmb = {{id: e.pointerId, x: e.clientX, y: e.clientY, accX: 0, accY: 0}};
       lens.setPointerCapture(e.pointerId);
       e.preventDefault();
     }} else if (e.button === 0) {{
@@ -2746,21 +2753,30 @@ function setBorder(w, style, color) {{
   lens.addEventListener('pointermove', function(e) {{
     if (drag && e.pointerId === drag.id)
       window.drag_to(e.clientX + window.screenX, e.clientY + window.screenY);
+    if (!rmb || e.pointerId !== rmb.id) return;
+    const dx = e.clientX - rmb.x, dy = e.clientY - rmb.y;
+    rmb.x = e.clientX; rmb.y = e.clientY;
+    if (lensShape === 'rectangle') {{
+      rmb.accX += dx; rmb.accY += dy;
+      let dw = 0, dh = 0;
+      while (rmb.accX >= 30) {{ rmb.accX -= 30; dw++; }}
+      while (rmb.accX <= -30) {{ rmb.accX += 30; dw--; }}
+      while (rmb.accY <= -30) {{ rmb.accY += 30; dh++; }}
+      while (rmb.accY >= 30) {{ rmb.accY -= 30; dh--; }}
+      if (dw || dh) window.rectangle_resize(dw, dh);
+    }} else {{
+      rmb.accX += dx - dy;
+      let steps = 0;
+      while (rmb.accX >= 30) {{ rmb.accX -= 30; steps++; }}
+      while (rmb.accX <= -30) {{ rmb.accX += 30; steps--; }}
+      if (steps) window.circle_resize(steps);
+    }}
   }});
   lens.addEventListener('pointerup', function(e) {{
     if (e.button === 0 && drag && e.pointerId === drag.id) {{
       drag = null;
       try {{ lens.releasePointerCapture(e.pointerId); }} catch (_) {{}}
-    }}
-  }});
-  lens.addEventListener('pointermove', function(e) {{
-    if (!rmb) return;
-    rmb.acc += e.clientY - rmb.y; rmb.y = e.clientY;
-    while (rmb.acc <= -30) {{ rmb.acc += 30; window.zoom_by(0.25); }}   // 上拖=放大
-    while (rmb.acc >= 30)  {{ rmb.acc -= 30; window.zoom_by(-0.25); }}
-  }});
-  lens.addEventListener('pointerup', function(e) {{
-    if (e.button === 2) {{
+    }} else if (e.button === 2 && rmb && e.pointerId === rmb.id) {{
       rmb = null;
       try {{ lens.releasePointerCapture(e.pointerId); }} catch (_) {{}}
     }}
@@ -2768,8 +2784,9 @@ function setBorder(w, style, color) {{
   lens.addEventListener('contextmenu', function(e) {{ if (e.altKey) e.preventDefault(); }});
 }})();
 </script></body></html>""".format(d=DMAX, bw=cfg["border_width"], marker=cfg["marker"],
+                                   shape=json.dumps(cfg.get("shape", "circle")),
                                    shape_height=shape_height, shape_radius=shape_radius,
-                                   scale=cfg["diameter"] / DMAX,
+                                   scale=lens_w / DMAX,
                                    bs=cfg["border_style"], bc=cfg["border_color"],
                                    gl_vs=json.dumps(GL_VS_GLSL),
                                    glz_lanczos=json.dumps(GLZ_LANCZOS_FS),
@@ -2950,15 +2967,18 @@ def main():
             except _NATIVE_ERRORS:
                 render_click_through_hwnds.discard(hwnd)
 
-    def resize_lens(d):
+    def resize_lens(d, rect_height=None):
         # 尺寸改 CSS transform 缩放：窗口几何（SetWindowPos）完全不动——分层窗口
         # 画面滞后几何一帧是残影的根源，几何不动则滞后无从谈起。
         # 内容净放大倍数=zoom，与镜头尺寸无关。lens 元素物理宽度恒为 DMAX*s
         # （WebView2 做不做 DPI 补偿都成立：补偿时 CSS=DMAX/dsf 再乘 dsf 还原），故 s=d/DMAX。
-        d = clamp(int(d), DMIN, DMAX)    # 统一钳制：滚轮和托盘都走这里
+        d = clamp(int(d), DMIN, DMAX)
         CFG["diameter"] = d
+        if rect_height is not None:
+            CFG["rect_height"] = clamp(int(rect_height), 1, DMAX)
+        width, height = lens_dimensions(d, CFG["shape"], CFG.get("rect_height"))
         def _do():
-            call_js(view, "setScale", d / DMAX)
+            call_js(view, "setSize", width, height, CFG["shape"])
             frame_evt.set()                    # 立即补一帧，低频态下不留空窗
         view.dispatch(_do)
 
@@ -2966,13 +2986,15 @@ def main():
         if shape not in ("circle", "rectangle"):
             return
         CFG["shape"] = shape
+        width, height = lens_dimensions(
+            CFG["diameter"], shape, CFG.get("rect_height"))
         def _do():
-            call_js(view, "setShape", shape)
+            call_js(view, "setShape", shape, width, height)
             frame_evt.set()
         view.dispatch(_do)
 
     def clamp_zoom(z):
-        return max(1.0, min(3.0, float(z)))   # 上限统一 3x：托盘/右键拖/bridge 曾三处不一致
+        return max(1.0, min(3.0, float(z)))   # 上限统一 3x：托盘、滚轮和 bridge 共用
 
     # ---- Bridge：供将来设置面板调用 ----
     def _set_zoom(z):
@@ -2982,8 +3004,20 @@ def main():
     def _zoom_by(dz):
         _set_zoom(round((float(CFG["zoom"]) + float(dz)) * 4) / 4)
 
+    def _circle_resize(steps):
+        if CFG["shape"] == "circle":
+            resize_lens(CFG["diameter"] + int(steps) * 20)
+
+    def _rectangle_resize(dw, dh):
+        if CFG["shape"] != "rectangle":
+            return
+        width, height = lens_dimensions(
+            CFG["diameter"], "rectangle", CFG.get("rect_height"))
+        resize_lens(width + int(dw) * 20, height + int(dh) * 20)
+
     win.bridge.expose(_set_zoom, name="set_zoom")
-    win.bridge.expose(lambda d: resize_lens(CFG["diameter"] + int(d) * 20), name="wheel_resize")
+    win.bridge.expose(_circle_resize, name="circle_resize")
+    win.bridge.expose(_rectangle_resize, name="rectangle_resize")
     def _renderer_status(name, ok):
         renderer_available[name] = bool(ok)
         renderer_reported.add(name)
@@ -3013,7 +3047,8 @@ def main():
         window_x = int(sx * dsf) - drag_off[0]
         window_y = int(sy * dsf) - drag_off[1]
         limit_left, limit_top, limit_right, limit_bottom = lens_window_drag_limits(
-            virtual_x, virtual_y, virtual_w, virtual_h, CFG["diameter"], CFG["shape"]
+            virtual_x, virtual_y, virtual_w, virtual_h,
+            CFG["diameter"], CFG["shape"], CFG.get("rect_height")
         )
         window_x = clamp(window_x, limit_left, limit_right)
         window_y = clamp(window_y, limit_top, limit_bottom)
@@ -3051,7 +3086,8 @@ def main():
 
                   d = CFG["diameter"]
                   z = max(1.0, float(CFG["zoom"]))
-                  lens_w, lens_h = lens_dimensions(d, CFG["shape"])
+                  lens_w, lens_h = lens_dimensions(
+                      d, CFG["shape"], CFG.get("rect_height"))
                   w = max(8, int(lens_w / z))
                   h = max(8, int(lens_h / z))
                   cur = wt.POINT()
@@ -3059,7 +3095,7 @@ def main():
                   lr = wt.RECT()
                   user32.GetWindowRect(get_host(), ctypes.byref(lr))
                   inside_lens = point_in_lens(
-                      cur.x, cur.y, lr, CFG["diameter"], CFG["shape"])
+                      cur.x, cur.y, lr, CFG["diameter"], CFG["shape"], CFG.get("rect_height"))
                   should_hide = (CFG["hide_system_cursor"] and inside_lens and
                                  (CFG["show_cursor"] or CFG["marker"] == "cross"))
                   scheme_changed = cursor_ctx.poll_scheme(0.01 if system_cursor_hidden else 0.25)
@@ -3359,7 +3395,7 @@ def main():
         tray = None
         try:
             def build_extra_menu(menu):
-                shape_names = {"circle": "圆形", "rectangle": "16:9 矩形"}
+                shape_names = {"circle": "圆形", "rectangle": "矩形"}
                 user32.AppendMenuW(menu, 0x0000, ID_TRAY_SHAPE,
                                    "放大器形状：" + shape_names.get(CFG["shape"], "圆形")
                                    + "（点击切换）")
@@ -3457,7 +3493,7 @@ def main():
     vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
     vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
     min_x, min_y, max_x, max_y = lens_window_drag_limits(
-        vx, vy, vw, vh, CFG["diameter"], CFG["shape"])
+        vx, vy, vw, vh, CFG["diameter"], CFG["shape"], CFG.get("rect_height"))
     # 鼠标靠近右/下边缘启动时，默认 +40 会把整个可见区域推出屏幕。
     start_x = clamp(pt.x + 40, min_x, max_x)
     start_y = clamp(pt.y + 40, min_y, max_y)
