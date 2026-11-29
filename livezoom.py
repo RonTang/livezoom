@@ -14,7 +14,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.28.1"
+__version__ = "0.29.2"
 
 import base64
 import ctypes
@@ -75,6 +75,8 @@ user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.MonitorFromWindow.restype = wt.HANDLE
 user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+user32.MonitorFromPoint.restype = wt.HANDLE
+user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
 user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
@@ -213,17 +215,25 @@ user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
 # DPI 感知：必须在创建窗口前调用（否则抓屏物理坐标与窗口逻辑尺寸错位）。
 # Python 的清单可能已把进程锁为 Per-Monitor V1；此时进程级 API 返回 ACCESS_DENIED，
 # 但 UI 线程仍可切到 V2。pyminiwebview 随后会识别该上下文，不再误报初始化失败。
+if hasattr(user32, "SetThreadDpiAwarenessContext"):
+    user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetThreadDpiAwarenessContext.restype = wt.HANDLE
 _dpi_aware = False
 if hasattr(user32, "SetProcessDpiAwarenessContext"):
     user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
     user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
     _dpi_aware = bool(user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))
     if not _dpi_aware and hasattr(user32, "SetThreadDpiAwarenessContext"):
-        user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
-        user32.SetThreadDpiAwarenessContext.restype = wt.HANDLE
         _dpi_aware = bool(user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4)))
 if not _dpi_aware:
     user32.SetProcessDPIAware()
+
+
+def _enable_thread_per_monitor_v2():
+    """进程清单锁为 V1 时，新建线程仍需各自切换到 V2，才能读写物理坐标。"""
+    if hasattr(user32, "SetThreadDpiAwarenessContext"):
+        user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+
 
 # Windows 默认定时器分辨率 15.6ms，会让 time.sleep(21ms) 睡到 30~40ms，拖垮抓帧节拍。
 # 提到 1ms 后高频态才能真正按 fps 跑满；退出时恢复。
@@ -810,6 +820,7 @@ class AsyncWindowFilter:
             print("[cursor] Magnification 切换系统指针失败", flush=True)
 
     def run(self):
+        _enable_thread_per_monitor_v2()
         screen = user32.GetDC(None)
         desktop = _PrintWindowCtx(screen)
         printers = {}
@@ -1570,13 +1581,21 @@ class WGCapture:
         self._border_required = bool(CFG.get("capture_border", False))
         self.session3 = None
         self._latest = None
+        self._latest_monitor = None
+        self._latest_left = self._latest_top = 0
         self._backs: list[_PixelBuffer | None] = [None, None]
         self._back_index = 0
         self._left = self._top = 0
+        self._monitor_lock = threading.Lock()
+        self._frame_event = threading.Event()
+        pt = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        self._target_monitor = user32.MonitorFromPoint(pt, 1)
+        self._active_monitor = None
         self._thread = threading.Thread(target=self._pump, daemon=True)
         self._thread.start()
 
-    def _setup(self):
+    def _setup(self, monitor):
         if _d3d11 is None:
             raise RuntimeError("自有 WGC 需要 d3d11")
         _d3d11.D3D11CreateDevice.argtypes = [
@@ -1607,10 +1626,13 @@ class WGCapture:
             self.rt_device = _WCom(rt.value, "IDirect3DDevice")
         finally:
             dxgi_dev.release()
-        monitor = user32.MonitorFromWindow(user32.GetShellWindow(), 1)
         mi = MONITORINFOEXW(); mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
-        user32.GetMonitorInfoW(monitor, ctypes.byref(mi))
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
+            raise RuntimeError("GetMonitorInfoW 失败")
         self._left, self._top = mi.rcMonitor.left, mi.rcMonitor.top
+        with self._lock:
+            self._latest = None
+            self._latest_monitor = None
         interop = _wfactory("Windows.Graphics.Capture.GraphicsCaptureItem",
                             _wguid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"))
         try:
@@ -1649,7 +1671,6 @@ class WGCapture:
                 print(f"[capture] 屏幕采集黄边={'开启' if actual else '关闭'}", flush=True)
         except _NATIVE_ERRORS as e:
             print(f"[capture] 屏幕采集黄边设置失败: {e}", flush=True)
-        self._frame_event = threading.Event()
         self._frame_delegate = _WDelegate(_frame_arrived_iid(), self._frame_event.set)
         self._frame_token = ctypes.c_int64()
         self.pool.hcall(8, (ctypes.c_void_p, ctypes.c_void_p),
@@ -1657,6 +1678,10 @@ class WGCapture:
         self.staging = None
         self.staging_size = (0, 0)
         self.session.hcall(6, ())
+        with self._monitor_lock:
+            self._active_monitor = monitor
+        print(f"[capture] WGC 就绪：{mi.szDevice}，原点=({self._left},{self._top})，"
+              f"尺寸={size.Width}x{size.Height}，include_cursor=False", flush=True)
 
     def _read_frame(self, frame):
         surface = frame.out(6, (), name="IDirect3DSurface")
@@ -1699,6 +1724,8 @@ class WGCapture:
                                        mapped.pData + row * mapped.RowPitch, row_bytes)
                 with self._lock:
                     self._latest = back
+                    self._latest_monitor = self._active_monitor
+                    self._latest_left, self._latest_top = self._left, self._top
                 self._back_index = 1 - self._back_index
             finally:
                 self.ctx.call(15, None, (ctypes.c_void_p, wt.UINT),
@@ -1706,54 +1733,77 @@ class WGCapture:
         finally:
             tex.release()
 
+    def _monitor_is_active(self, monitor):
+        with self._monitor_lock:
+            return self._target_monitor == monitor and self._active_monitor == monitor
+
+    def _close_session(self):
+        delegate = getattr(self, "_frame_delegate", None)
+        if delegate is not None:
+            try:
+                self.pool.hcall(9, (ctypes.c_int64,), self._frame_token.value)
+            except _NATIVE_ERRORS:
+                pass
+            delegate.release()
+            self._frame_delegate = None
+        if self.session3 is not None:
+            self.session3.release()
+            self.session3 = None
+        for name in ("session", "pool"):
+            obj = getattr(self, name, None)
+            if obj is not None:
+                _wclose(obj)
+                setattr(self, name, None)
+        for name in ("staging", "item", "rt_device", "ctx", "dev"):
+            obj = getattr(self, name, None)
+            if obj is not None:
+                obj.release()
+                setattr(self, name, None)
+        with self._monitor_lock:
+            self._active_monitor = None
+        with self._lock:
+            self._latest = None
+            self._latest_monitor = None
+
     def _pump(self):
+        _enable_thread_per_monitor_v2()
         ro_initialized = False
         try:
             hr = _combase.RoInitialize(1)
             if hr < 0 and hr != -2147417850:
                 raise RuntimeError(f"RoInitialize hr=0x{hr & 0xFFFFFFFF:08X}")
             ro_initialized = hr >= 0
-            self._setup()
-            print("[capture] 自有 WGC 就绪（WinRT, include_cursor=False）", flush=True)
             while not self._closed:
-                self._frame_event.clear()
-                latest = None
-                while not self._closed:
-                    ptr = ctypes.c_void_p()
-                    self.pool.hcall(7, (ctypes.c_void_p,), ctypes.byref(ptr))
-                    if not ptr.value:
-                        break
-                    if latest is not None:
-                        latest.release()
-                    latest = _WCom(ptr.value, "Direct3D11CaptureFrame")
-                if latest is not None:
-                    try:
-                        self._read_frame(latest)
-                    finally:
-                        latest.release()
-                else:
-                    self._frame_event.wait(0.1)
+                with self._monitor_lock:
+                    monitor = self._target_monitor
+                try:
+                    self._setup(monitor)
+                    while not self._closed and self._monitor_is_active(monitor):
+                        self._frame_event.clear()
+                        latest = None
+                        while not self._closed and self._monitor_is_active(monitor):
+                            ptr = ctypes.c_void_p()
+                            self.pool.hcall(7, (ctypes.c_void_p,), ctypes.byref(ptr))
+                            if not ptr.value:
+                                break
+                            if latest is not None:
+                                latest.release()
+                            latest = _WCom(ptr.value, "Direct3D11CaptureFrame")
+                        if latest is not None:
+                            try:
+                                self._read_frame(latest)
+                            finally:
+                                latest.release()
+                        else:
+                            self._frame_event.wait(0.1)
+                finally:
+                    self._close_session()
         # noinspection PyBroadException
         except Exception as e:
             self.ok = False
             print(f"[wgc] 自有采集失败: {type(e).__name__}: {e}", flush=True)
         finally:
-            if getattr(self, "_frame_delegate", None) is not None:
-                try:
-                    self.pool.hcall(9, (ctypes.c_int64,), self._frame_token.value)
-                except _NATIVE_ERRORS:
-                    pass
-                self._frame_delegate.release()
-            if self.session3 is not None:
-                self.session3.release()
-            for name in ("session", "pool"):
-                obj = getattr(self, name, None)
-                if obj is not None:
-                    _wclose(obj)
-            for name in ("staging", "item", "rt_device", "ctx", "dev"):
-                obj = getattr(self, name, None)
-                if obj is not None:
-                    obj.release()
+            self._close_session()
             if ro_initialized:
                 _combase.RoUninitialize()
 
@@ -1773,22 +1823,37 @@ class WGCapture:
         if not self.ok:
             return None
         t0 = time.perf_counter()
+        monitor = user32.MonitorFromPoint(wt.POINT(x + w // 2, y + h // 2), 1)
+        with self._monitor_lock:
+            changed = self._target_monitor != monitor
+            active = self._active_monitor == monitor
+            if changed:
+                self._target_monitor = monitor
+        if changed:
+            with self._lock:
+                self._latest = None
+                self._latest_monitor = None
+            self._frame_event.set()
+            print("[capture] 指针进入另一显示器，正在切换 WGC 采集会话", flush=True)
+        if not active:
+            return None
         with self._lock:
             data = self._latest
-            if data is None:
+            if data is None or self._latest_monitor != monitor:
                 return None
-            sx, sy = x - self._left, y - self._top
+            sx, sy = x - self._latest_left, y - self._latest_top
             frame_h, frame_w = data.h, data.w
             x0, y0 = max(0, sx), max(0, sy)
             x1, y1 = min(frame_w, sx + w), min(frame_h, sy + h)
-            if x1 - x0 < 8 or y1 - y0 < 8:
+            if x0 >= x1 or y0 >= y1:
                 return None
             row_bytes = (x1 - x0) * 4
-            out = bytearray(row_bytes * (y1 - y0))
+            out = bytearray(w * h * 4)
             out_view = memoryview(out)
+            target_x, target_y = x0 - sx, y0 - sy
             for row in range(y0, y1):
                 si = (row * frame_w + x0) * 4
-                di = (row - y0) * row_bytes
+                di = ((target_y + row - y0) * w + target_x) * 4
                 out_view[di:di + row_bytes] = data.view[si:si + row_bytes]
         self.last_blt = time.perf_counter() - t0
         self.last_dib = 0.0
@@ -2791,13 +2856,13 @@ function setBorder(w, style, color) {{
     }} else if (e.button === 0) {{
       drag = {{id: e.pointerId}};
       lens.setPointerCapture(e.pointerId);
-      window.begin_drag(e.clientX + window.screenX, e.clientY + window.screenY);
+      window.begin_drag();
       e.preventDefault();
     }}
   }});
   lens.addEventListener('pointermove', function(e) {{
     if (drag && e.pointerId === drag.id)
-      window.drag_to(e.clientX + window.screenX, e.clientY + window.screenY);
+      window.drag_to();
     if (!rmb || e.pointerId !== rmb.id) return;
     const dx = e.clientX - rmb.x, dy = e.clientY - rmb.y;
     rmb.x = e.clientX; rmb.y = e.clientY;
@@ -2932,16 +2997,6 @@ def main():
     print(f"[lens] exclude-from-capture: {wda_state[0]}"
           f"{'' if CFG.get('exclude_from_capture', True) else '（已按配置关闭，录屏软件可拍到放大镜）'}",
           flush=True)
-    # 显示器缩放比 dsf：只用于拖动坐标换算——screenX/clientX 恒为 DIP，
-    # SetWindowPos 要物理 px，故乘 dsf（与 WebView2 是否做 DPI 补偿无关）。
-    if hasattr(user32, "GetDpiForWindow"):
-        user32.GetDpiForWindow.argtypes = [wt.HWND]
-        user32.GetDpiForWindow.restype = wt.UINT
-        dsf = user32.GetDpiForWindow(host_hwnd) / 96.0
-    else:
-        dsf = 1.0
-    print(f"[lens] display scale: {dsf}", flush=True)
-
     def get_host():
         return host_hwnd
 
@@ -2982,7 +3037,7 @@ def main():
         # 尺寸改 CSS transform 缩放：窗口几何（SetWindowPos）完全不动——分层窗口
         # 画面滞后几何一帧是残影的根源，几何不动则滞后无从谈起。
         # 内容净放大倍数=zoom，与镜头尺寸无关。lens 元素物理宽度恒为 DMAX*s
-        # （WebView2 做不做 DPI 补偿都成立：补偿时 CSS=DMAX/dsf 再乘 dsf 还原），故 s=d/DMAX。
+        # （WebView2 做不做 DPI 补偿都成立：CSS 尺寸乘 DPI 缩放比后还原），故 s=d/DMAX。
         d = clamp(int(d), DMIN, DMAX)
         CFG["diameter"] = d
         if rect_height is not None:
@@ -3045,18 +3100,22 @@ def main():
     win.bridge.expose(_zoom_by, name="zoom_by")
     drag_off = [0, 0]   # 拖动起点：鼠标屏幕坐标 - 窗口左上角
 
-    def begin_drag(sx, sy):
+    def begin_drag():
         rect = wt.RECT()
+        pt = wt.POINT()
         user32.GetWindowRect(get_host(), ctypes.byref(rect))
-        drag_off[0] = int(sx * dsf) - rect.left    # JS 是 CSS px，SetWindowPos 要物理 px
-        drag_off[1] = int(sy * dsf) - rect.top
+        user32.GetCursorPos(ctypes.byref(pt))
+        drag_off[0] = pt.x - rect.left
+        drag_off[1] = pt.y - rect.top
 
-    def drag_to(sx, sy):
-        # 自实现拖动：不做系统那套顶边回弹/吸附；只保证当前可见区域不离开虚拟屏。
+    def drag_to():
+        # 直接读取 Per-Monitor V2 物理坐标，跨不同 DPI 屏幕时不使用 CSS/DIP 换算。
+        pt = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
         virtual_x, virtual_y = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
         virtual_w, virtual_h = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
-        window_x = int(sx * dsf) - drag_off[0]
-        window_y = int(sy * dsf) - drag_off[1]
+        window_x = pt.x - drag_off[0]
+        window_y = pt.y - drag_off[1]
         limit_left, limit_top, limit_right, limit_bottom = lens_window_drag_limits(
             virtual_x, virtual_y, virtual_w, virtual_h,
             CFG["diameter"], CFG["shape"], CFG.get("rect_height")
@@ -3077,6 +3136,7 @@ def main():
     # ---- 抓屏推送线程 ----
     def capture_loop():
         nonlocal frame_id, inflight, visible, last_pos, last_grab, prev_frame
+        _enable_thread_per_monitor_v2()
         was_high = False          # 已确认的稳定频率状态；本轮检测结果写回这里
         stable_since = None       # 高频下首个“哨兵未命中且 bytes 相同”的时刻
         high_reason = "mouse"     # 进入高频的原因：mouse / content / cursor
@@ -3111,10 +3171,18 @@ def main():
                                  (CFG["show_cursor"] or CFG["marker"] == "cross"))
                   cursor_ctx.poll_scheme(0.01 if system_cursor_hidden else 0.25)
                   hide_system_cursor(should_hide)
-                  virtual_x, virtual_y = (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77))
-                  virtual_w, virtual_h = (user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))
-                  x = clamp(cur.x - w // 2, virtual_x, virtual_x + virtual_w - w)
-                  y = clamp(cur.y - h // 2, virtual_y, virtual_y + virtual_h - h)
+                  monitor = user32.MonitorFromPoint(cur, 1)
+                  mi = MONITORINFOEXW(); mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+                  if user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
+                      bounds = mi.rcMonitor
+                  else:
+                      bounds = wt.RECT(
+                          user32.GetSystemMetrics(76), user32.GetSystemMetrics(77),
+                          user32.GetSystemMetrics(76) + user32.GetSystemMetrics(78),
+                          user32.GetSystemMetrics(77) + user32.GetSystemMetrics(79))
+                  # 截区不跨显示器：WGC 会话只采集指针所在屏幕，边缘处保持完整 w×h。
+                  x = clamp(cur.x - w // 2, bounds.left, bounds.right - w)
+                  y = clamp(cur.y - h // 2, bounds.top, bounds.bottom - h)
                   # high：哨兵命中则继续；未命中再由 bytes 复核，连续静默后才降 low。
                   # low：只按 low_interval 抓帧，由 bytes 精确比较负责立即升 high。
                   now = time.perf_counter()
@@ -3279,6 +3347,7 @@ def main():
     # ---- PPT 全屏状态机 ----
     def state_loop():
         nonlocal visible, manual_hidden, manual_wake
+        _enable_thread_per_monitor_v2()
         ppt_fs_prev = None
         while running:
             # noinspection PyBroadException
@@ -3500,6 +3569,7 @@ def main():
 
     tids = {}   # 线程原生 ID（control_loop 用于接收退出通知）
     def control_loop_tid():
+        _enable_thread_per_monitor_v2()
         tids["control"] = threading.get_native_id()
         control_loop()
     threads = [threading.Thread(target=capture_loop, daemon=True),

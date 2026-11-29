@@ -12,6 +12,7 @@ LiveZoom 使用自有 Windows Graphics Capture（WGC）采集桌面，通过 Web
 - WGC 屏幕黄色采集边框默认关闭，可在托盘菜单中开启。
 - 内置 GL-Lanczos 和 NVIDIA NIS 实验方案；JS 平滑仅在两种 WebGL 方案都不可用时自动回退。
 - 录屏软件可见模式下，通过后台窗口重建避免“自己放大自己”。
+- 支持双显示器及不同 DPI：WGC 随指针切换采集屏幕，放大画面使用物理像素；截区在屏幕边缘限制于当前显示器，不跨屏拼接。
 - 自动识别 PowerPoint / WPS 演示全屏，支持临时唤醒。
 - 全局热键、系统托盘、点击穿透和 Alt 拖动。
 - 不依赖 NumPy、capturekit、Pillow 或 FFmpeg。
@@ -121,6 +122,9 @@ LiveZoom 使用两套互补的检测机制：
 - 固定 `bytearray`、`memoryview` 和 C 层按行复制，不需要 NumPy。
 - 使用 `DrawIconEx` 的动画帧序号枚举并缓存真实彩色动画光标，以 20 FPS 播放；静态光标继续使用掩码/Alpha 合成，控制面板更换指针后自动刷新缓存。
 - 通过 `MagShowSystemCursor` 隐藏未放大的系统指针，不修改用户的系统光标配置。
+- WGC 按指针所在 `HMONITOR` 动态重建采集会话；帧携带显示器标记与物理原点，防止跨屏切换时误用旧帧。
+- 在抓屏、滤镜、状态、托盘及 WGC 工作线程入口显式启用 Per-Monitor V2；兼容 Python 清单把进程默认锁定为 V1、pyminiwebview 只能回退切换 UI 线程的情况。
+- 拖动直接读取 Per-Monitor V2 物理指针坐标，不再使用启动时缓存的 DPI 缩放比，兼容不同 DPI 的显示器。
 - 通过 `IGraphicsCaptureSession3.IsBorderRequired` 设置并读回屏幕采集黄边状态。
 - WebView2 Canvas 整帧覆盖，避免旧光标像素参与混合。
 - 录屏重叠区域优先使用 Magnification 双窗口过滤获取 DWM 合成背景，`PrintWindow` 按窗口顺序重建作为回退。
@@ -158,6 +162,8 @@ Use `Ctrl+Alt+H` to toggle visibility and `Ctrl+Alt+M` to wake the lens during a
 ## 更新日志
 
 ```text
+0.29.2 恢复抓屏、滤镜、状态、托盘及 WGC 工作线程入口的 Per-Monitor V2 切换：实测当前 Python 清单将进程默认锁为 V1，进程级设置返回 ACCESS_DENIED，pyminiwebview 的线程回退只覆盖 UI 线程，新建工作线程仍为 V1
+0.29.0 WGC 改为跟随指针所在显示器动态切换会话，支持指针与放大镜分属双屏及不同 DPI；截区限制在指针屏幕内并固定输出尺寸；拖动改用物理指针坐标，移除启动时缓存的 DPI 换算
 0.28.1 修复 Windows 11 关闭按钮工具提示闪烁：系统真实指针隐藏改用 MagShowSystemCursor，不再替换透明光标；WinEvent 在提示出现时立即恢复镜头 Z 序，避免正常提示与放大提示长期并存；Magnification 初始化、滤镜与指针切换统一由后台线程管理，移出时通过 SPI_SETCURSORS 重载并刷新指针，保留录屏可见模式兼容
 0.28.0 Alt+滚轮改为调整放大倍数；Alt+右键拖动改为调整圆形大小或矩形独立宽高；矩形默认 16:9，自定义高度同步适配采集、拖动边界和系统指针隐藏；进入放大区域隐藏系统真实指针改为默认开启
 0.27.6 修复透明外区域单击可穿透但桌面双击偶发被截获：将 WS_EX_TRANSPARENT 同步到独立 WebView 顶层窗口，不再依赖透明像素命中；Alt 交互时两层同步恢复输入
