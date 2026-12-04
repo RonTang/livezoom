@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.22"
+__version__ = "0.34.23"
 
 import base64
 import ctypes
@@ -2564,8 +2564,6 @@ class _RecordingEdgeProxy:
             # proxy 命中时由 proxy 独占系统 cursor；Magnification 负责隐藏真实指针。
             user32.SetCursor(frames[start_index])
             self._log_cursor_state(tag + "-transparent-current")
-            self.system_guard.hide()
-            self._log_cursor_state(tag + "-roles-hidden")
             # nudge 后的 WM_SETCURSOR 仍保留；这里只保证入圈首帧不等待异步消息才改变形态。
             j2 = self.factory.transparent_copy()
             for index in range(start_index, len(frames)):
@@ -2584,6 +2582,10 @@ class _RecordingEdgeProxy:
                         sync_after_nudge=True, issue_nudge=False,
                         confirm_hold=0.004)
                     self._log_cursor_state(f"{tag}-frame{index}-retry")
+            # 先确认 proxy 的透明 cursor 已成为全局 cursor，再透明化系统角色；
+            # 反过来会在角色切换的数毫秒内暴露 DefWindowProc 的默认箭头。
+            self.system_guard.hide()
+            self._log_cursor_state(tag + "-roles-hidden")
             burst_started = time.perf_counter()
             if not (user32.GetAsyncKeyState(0x01) & 0x8000):
                 for burst_index, (handle, delta) in enumerate(
@@ -2664,14 +2666,12 @@ class _RecordingEdgeProxy:
             self._log_cursor_state(tag + "-source")
             visible_copy = self.factory.copy(source)
             visible_retry = self.factory.copy(source)
-            hidden_copy = self.factory.transparent_copy()
             fast_path = bool(self.proxy is not None and user32.IsWindowVisible(self.proxy))
             if fast_path:
-                self._activate_prepared_proxy(hidden_copy, tag + "-hidden-handoff")
+                self._activate_prepared_proxy(visible_copy, tag + "-visible-handoff")
             else:
-                self._show_proxy(hidden_copy, tag + "-hidden-handoff")
-            self._log_cursor_state(tag + "-hidden-handoff")
-            show_ready = True
+                self._show_proxy(visible_copy, tag + "-visible-handoff")
+            self._log_cursor_state(tag + "-visible-handoff")
             # 系统角色仍透明时先提交 proxy 目标形态，避免恢复角色时目标窗口的
             # 默认箭头进入 visible 之前的观察窗口。
             self._notify_frame(visible_copy, tag + "-previsible", 0,

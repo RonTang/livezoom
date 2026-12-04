@@ -162,6 +162,7 @@ Use `Ctrl+Alt+H` to toggle visibility and `Ctrl+Alt+M` to wake the lens during a
 ## 更新日志
 
 ```text
+0.34.23 修复录屏可见模式进出边界偶发默认箭头：入圈先确认 proxy 透明 cursor 生效再隐藏系统角色；出圈直接建立可见 proxy，移除透明命中到可见副本之间的交接空窗
 0.34.22 录屏可见模式移除 AttachThreadInput 和 detach 后 Wait 覆盖：proxy 仅在命中期间控制指针，park 后交还目标窗口；系统角色透明仅用于内部隐藏，出圈恢复后不再参与形态竞争
 0.29.2 恢复抓屏、滤镜、状态、托盘及 WGC 工作线程入口的 Per-Monitor V2 切换：实测当前 Python 清单将进程默认锁为 V1，进程级设置返回 ACCESS_DENIED，pyminiwebview 的线程回退只覆盖 UI 线程，新建工作线程仍为 V1
 0.29.0 WGC 改为跟随指针所在显示器动态切换会话，支持指针与放大镜分属双屏及不同 DPI；截区限制在指针屏幕内并固定输出尺寸；拖动改用物理指针坐标，移除启动时缓存的 DPI 换算
