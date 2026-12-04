@@ -162,6 +162,7 @@ Use `Ctrl+Alt+H` to toggle visibility and `Ctrl+Alt+M` to wake the lens during a
 ## 更新日志
 
 ```text
+0.34.28 新增 Magnification 系统指针隐藏确认事件：enter 在确认 MagShowSystemCursor(False) 已执行后才进行 proxy/角色切换，消除异步隐藏延迟造成的默认 Arrow 窗口
 0.34.27 验证 SetCursorPos 成对微移能否强制 proxy 接收真实 WM_SETCURSOR；相比 SendInput nudge 不经过注入输入过滤，移动范围受 3×3 边界锁约束
 0.34.25 撤回未生效的成对 nudge；proxy 命中后直接 SetCursor(NULL) 提交无指针状态，再按透明类 cursor 继续处理 WM_SETCURSOR
 0.34.24 修复 proxy 已命中但全局 cursor 仍停留在旧形态：入圈透明首帧和出圈可见首帧各执行一次成对 1px nudge，强制 WM_SETCURSOR 立即走命中 proxy，随后恢复原坐标

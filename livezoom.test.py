@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.27"
+__version__ = "0.34.28"
 
 import base64
 import ctypes
@@ -906,13 +906,14 @@ class _MagnificationCapture:
 class AsyncWindowFilter:
     """后台发布 DWM 合成背景；Magnification 运行时、滤镜和指针切换均由本线程管理。"""
     def __init__(self, get_host, is_running, is_recordable, cursor_hide_request, cursor_event,
-                 get_proxy=None, cursor_show_event=None):
+                 get_proxy=None, cursor_show_event=None, cursor_hide_event=None):
         self.get_host = get_host
         self.is_running = is_running
         self.is_recordable = is_recordable
         self.cursor_hide_request = cursor_hide_request
         self.cursor_event = cursor_event
         self.cursor_show_event = cursor_show_event
+        self.cursor_hide_event = cursor_hide_event
         self.get_proxy = get_proxy
         self.fast = False
         self._lock = threading.Lock()
@@ -967,8 +968,12 @@ class AsyncWindowFilter:
         if self.cursor_show_event is not None and result:
             if requested:
                 self.cursor_show_event.clear()
+                if self.cursor_hide_event is not None:
+                    self.cursor_hide_event.set()
             else:
                 self.cursor_show_event.set()
+                if self.cursor_hide_event is not None:
+                    self.cursor_hide_event.clear()
 
     def run(self):
         _enable_thread_per_monitor_v2()
@@ -1921,11 +1926,13 @@ def _write_window_long(hwnd, index, value):
 class _RecordingEdgeProxy:
     """v0.7.10/v0.7.11 功能核；窗口只能由 RecordingCursorGuard 的工作线程操作。"""
     def __init__(self, cursor_ctx, cursor_show_event=None,
-                 cursor_hide_request=None, cursor_event=None):
+                 cursor_hide_request=None, cursor_event=None,
+                 cursor_hide_event=None):
         self.cursor_ctx = cursor_ctx
         self.cursor_show_event = cursor_show_event
         self.cursor_hide_request = cursor_hide_request
         self.cursor_event = cursor_event
+        self.cursor_hide_event = cursor_hide_event
         self.factory = _RecordingCursorFactory()
         self.system_guard = _RecordingSystemCursorGuard(self.factory, cursor_ctx)
         self.proxy = None
@@ -2113,10 +2120,19 @@ class _RecordingEdgeProxy:
             f"global_after=0x{self._global_cursor_handle():X}")
 
     def mag_hide(self, hide):
-        # MagInitialize/MagShowSystemCursor 仍由正式版 AsyncWindowFilter 统一管理；
-        # 这里只记录实验状态，绝不从 proxy 线程重复初始化 Magnification。
+        # MagShowSystemCursor 由 AsyncWindowFilter 执行。进入前等待隐藏确认，
+        # 避免 proxy 与角色切换发生在系统指针仍可见的窗口内。
         if self.mag_hidden != hide:
             self.mag_hidden = hide
+            if (self.cursor_hide_request is not None and
+                    self.cursor_event is not None):
+                if hide and self.cursor_hide_event is not None:
+                    self.cursor_hide_event.clear()
+                self.cursor_hide_request[0] = hide
+                self.cursor_event.set()
+                if hide and self.cursor_hide_event is not None:
+                    if not self.cursor_hide_event.wait(0.020):
+                        _log_cursor("Magnification 隐藏确认超时")
             _log_cursor(f"Magnification 主程序请求状态={'隐藏' if hide else '显示'}")
 
     @staticmethod
@@ -3032,11 +3048,13 @@ class _PrecisionEntryWatcher:
 class RecordingCursorGuard:
     """正式版录屏守卫：独立工作线程持续泵 proxy 消息，抓屏线程只发布快照。"""
     def __init__(self, cursor_ctx, cursor_show_event=None,
-                 cursor_hide_request=None, cursor_event=None):
+                 cursor_hide_request=None, cursor_event=None,
+                 cursor_hide_event=None):
         self._cursor_ctx = cursor_ctx
         self._cursor_show_event = cursor_show_event
         self._cursor_hide_request = cursor_hide_request
         self._cursor_event = cursor_event
+        self._cursor_hide_event = cursor_hide_event
         self._condition = threading.Condition()
         self._running = True
         self._enabled = False
@@ -3157,7 +3175,8 @@ class RecordingCursorGuard:
         try:
             self._lab = _RecordingEdgeProxy(
                 self._cursor_ctx, self._cursor_show_event,
-                self._cursor_hide_request, self._cursor_event)
+                self._cursor_hide_request, self._cursor_event,
+                self._cursor_hide_event)
             self._register_proxy_class()
             self._watcher = _PrecisionEntryWatcher(self._lab)
             self._watcher.start()
@@ -4931,6 +4950,7 @@ def main():
     recording_cursor_cache = {"ready": False}
     cursor_event = threading.Event()
     cursor_show_event = threading.Event()
+    cursor_hide_event = threading.Event()
     renderer_available = {"gllanczos": False, "nis": False}
     renderer_reported = set()
 
@@ -5012,7 +5032,8 @@ def main():
           flush=True)
     _log_cursor(f"startup recordable={not wda_state[0]}")
     recording_cursor = RecordingCursorGuard(
-        cursor_ctx, cursor_show_event, cursor_hide_request, cursor_event)
+        cursor_ctx, cursor_show_event, cursor_hide_request, cursor_event,
+        cursor_hide_event)
     def get_host():
         return host_hwnd
 
@@ -5020,7 +5041,8 @@ def main():
         get_host, lambda: running, lambda: visible and not wda_state[0],
         cursor_hide_request, cursor_event,
         get_proxy=lambda: recording_cursor.hwnd,
-        cursor_show_event=cursor_show_event)
+        cursor_show_event=cursor_show_event,
+        cursor_hide_event=cursor_hide_event)
 
     def set_lens_visible(on):
         user32.ShowWindow(get_host(), 4 if on else 0)   # SW_SHOWNOACTIVATE / SW_HIDE
