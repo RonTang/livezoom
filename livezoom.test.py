@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.37"
+__version__ = "0.34.38"
 
 import base64
 import ctypes
@@ -101,8 +101,6 @@ user32.IsWindowVisible.restype = wt.BOOL
 user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
-user32.AttachThreadInput.restype = wt.BOOL
 user32.MonitorFromWindow.restype = wt.HANDLE
 user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
 user32.MonitorFromPoint.restype = wt.HANDLE
@@ -1565,7 +1563,6 @@ class CursorCtx:
 # ---------------- 录屏可见：v0.7.11 边沿 proxy＋预测走廊＋系统角色稳态 ----------------
 RECORDING_PROXY_SIZE = 96
 ENTRY_BRAKE_DURATION = 0.080
-EXIT_BRAKE_DURATION = 0.075
 EXIT_ARROW_RESTORE_DELAY = 0.020
 ENTRY_EDGE_MAX_DEPTH = 3
 WATCH_INTERVAL_SECONDS = 0.0005
@@ -1575,10 +1572,8 @@ WATCH_PREDICT_HORIZON = 0.012
 REENTRY_LOCK_WINDOW = 0.300
 REENTRY_EXIT_MARGIN = 48
 REENTRY_MIN_EXIT_DEPTH = 2
-RECONCILE_HIDE_DWELL = 0.060
 EXIT_VISIBLE_HOLD = 0.032
 PROBE_SETTLE_MAX = 0.006
-PROBE_SETTLE_STABLE = 0.001
 SMTO_BLOCK = 0x0001
 SMTO_ABORTIFHUNG = 0x0002
 GCLP_HCURSOR = -12
@@ -1956,9 +1951,6 @@ class _RecordingEdgeProxy:
         self.brake_lock = threading.RLock()
         self.zone = _LensZone()
         self.transition_count = 0
-        self.reconcile_due = None
-        self.reconcile_serial = -1
-        self.reconcile_attempt = 0
         self.setcursor_serial = 0
         self.trace_wndproc = False
         self.transition_watch_active = False
@@ -2037,11 +2029,6 @@ class _RecordingEdgeProxy:
                 user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, handle)
         self.set_cursor_override(source)
 
-    def _global_cursor_handle(self):
-        info = CURSORINFO()
-        info.cbSize = ctypes.sizeof(info)
-        return info.hCursor if user32.GetCursorInfo(ctypes.byref(info)) else 0
-
     def _log_cursor_state(self, tag):
         local = user32.GetCursor()
         info = CURSORINFO()
@@ -2075,58 +2062,6 @@ class _RecordingEdgeProxy:
             f"transparent={bool(proxy_style & WS_EX_TRANSPARENT)} "
             f"class_cursor=0x{int(proxy_cursor or 0):X} "
             f"inside={self.inside} armed={self.armed}")
-
-    def _attach_input_thread(self, tag):
-        point = wt.POINT()
-        if not user32.GetCursorPos(ctypes.byref(point)):
-            return None
-        target = user32.WindowFromPoint(point)
-        name = (wt.WCHAR * 256)()
-        if target:
-            user32.GetClassNameW(target, name, len(name))
-        if name.value == "CASCADIA_HOSTING_WINDOW_CLASS":
-            _log_cursor(
-                f"attach-input[{tag}] skip-modern-host target=0x{int(target or 0):X} "
-                f"class={name.value!r} global=0x{self._global_cursor_handle():X}")
-            return None
-        pid = wt.DWORD()
-        target_tid = int(user32.GetWindowThreadProcessId(
-            target, ctypes.byref(pid)) or 0) if target else 0
-        current_tid = int(kernel32.GetCurrentThreadId())
-        if not target_tid or target_tid == current_tid:
-            _log_cursor(
-                f"attach-input[{tag}] skip target=0x{int(target or 0):X} "
-                f"class={name.value!r} target_tid={target_tid} "
-                f"proxy_tid={current_tid} "
-                f"global=0x{self._global_cursor_handle():X}")
-            return None
-        global_before = self._global_cursor_handle()
-        ctypes.set_last_error(0)
-        ok = bool(user32.AttachThreadInput(
-            current_tid, target_tid, True))
-        error = ctypes.get_last_error()
-        _log_cursor(
-            f"attach-input[{tag}] target=0x{int(target or 0):X} "
-            f"class={name.value!r} target_tid={target_tid} "
-            f"proxy_tid={current_tid} ok={ok} "
-            f"err={error} global_before=0x{int(global_before or 0):X} "
-            f"global_after=0x{self._global_cursor_handle():X}")
-        return (current_tid, target_tid) if ok else None
-
-    def _detach_input_thread(self, attached, tag):
-        if attached is None:
-            return
-        current_tid, target_tid = attached
-        global_before = self._global_cursor_handle()
-        ctypes.set_last_error(0)
-        ok = bool(user32.AttachThreadInput(
-            current_tid, target_tid, False))
-        error = ctypes.get_last_error()
-        _log_cursor(
-            f"detach-input[{tag}] target_tid={target_tid} "
-            f"proxy_tid={current_tid} ok={ok} err={error} "
-            f"global_before=0x{int(global_before or 0):X} "
-            f"global_after=0x{self._global_cursor_handle():X}")
 
     def mag_hide(self, hide):
         # MagShowSystemCursor 由 AsyncWindowFilter 执行。进入前等待隐藏确认，
@@ -2323,7 +2258,11 @@ class _RecordingEdgeProxy:
         _log_cursor(f"proxy[{tag}] 驻留窗口转为可命中")
 
     def _prime_proxy_cursor(self, cursor_handle, tag):
-        """在边界锁内微移一次，强制系统向已命中的 proxy 派发 WM_SETCURSOR。"""
+        """在边界锁内真实微移一次，迫使系统把 WM_SETCURSOR 派给命中 proxy。
+
+        直接向 proxy 发送消息只能改当前线程 cursor；此处的小幅真实移动用于
+        Windows 完成 hit-test/所有权更新。移动始终受边界锁约束。
+        """
         point = wt.POINT()
         if not user32.GetCursorPos(ctypes.byref(point)):
             return False
@@ -2573,7 +2512,6 @@ class _RecordingEdgeProxy:
         self._destroy_proxy("disarm")
         self.prepared_frames = None
         self.armed = False
-        self.reconcile_due = None
         self.cursor_source = None
         self.cursor_ctx.set_recording_override(None)
 
@@ -2582,9 +2520,6 @@ class _RecordingEdgeProxy:
             return
         self._log_cursor_state("left-release")
         # 目标窗口已经拥有最终指针形态；松开左键时不再重放可见状态。
-        self.reconcile_serial = self.transition_count
-        self.reconcile_attempt = 0
-        self.reconcile_due = None
 
     def enter_zone(self):
         if self.entry_brake_active and self.entry_brake_manual:
@@ -2682,10 +2617,7 @@ class _RecordingEdgeProxy:
             self.transition_watch_active = False
             self.transition_watch_tag = ""
             self.transition_last_state = None
-        self.reconcile_serial = self.transition_count
-        self.reconcile_attempt = 0
         # 进入后只由目标窗口继续更新形态，不再定时重新提交可见 proxy。
-        self.reconcile_due = None
         self.refresh_cursor_override()
 
     def leave_zone(self):
@@ -2815,71 +2747,8 @@ class _RecordingEdgeProxy:
             self.transition_watch_active = False
             self.transition_watch_tag = ""
             self.transition_last_state = None
-        self.reconcile_serial = self.transition_count
-        self.reconcile_attempt = 0
         # 首次 leave 的 proxy 可见通知已完成；不再重放区外或区内可见帧。
-        self.reconcile_due = None
         self.refresh_cursor_override()
-
-    def maybe_reconcile(self):
-        if self.reconcile_due is None or time.perf_counter() < self.reconcile_due:
-            return
-        if not self.proxy_enabled:
-            self.reconcile_due = None
-            return
-        point = wt.POINT()
-        if not user32.GetCursorPos(ctypes.byref(point)):
-            return
-        expected = self.zone.contains(point.x, point.y)
-        serial = self.reconcile_serial
-        self.reconcile_attempt += 1
-        attempt = self.reconcile_attempt
-        self.reconcile_due = None
-        if expected != self.inside:
-            return
-        tag = f"reconcile-{serial}-{attempt}-{'hide' if expected else 'show'}"
-        try:
-            if expected:
-                self.mag_hide(True)
-                handle = self.factory.transparent_copy()
-                self._show_proxy(handle, tag)
-                now = wt.POINT()
-                if (user32.GetCursorPos(ctypes.byref(now)) and
-                        self.zone.contains(now.x, now.y)):
-                    self._notify_frame(handle, tag + "-J", 0.006)
-                    self.system_guard.hide()
-                    dwell_deadline = time.perf_counter() + RECONCILE_HIDE_DWELL
-                    while time.perf_counter() < dwell_deadline:
-                        now = wt.POINT()
-                        if not (user32.GetCursorPos(ctypes.byref(now)) and
-                                self.zone.contains(now.x, now.y)):
-                            break
-                        user32.SetWindowPos(self.proxy, wt.HWND(-1),
-                                            now.x - RECORDING_PROXY_SIZE // 2,
-                                            now.y - RECORDING_PROXY_SIZE // 2,
-                                            RECORDING_PROXY_SIZE, RECORDING_PROXY_SIZE,
-                                            SWP_NOACTIVATE)
-                        _recording_pump_messages(min(0.005, dwell_deadline - time.perf_counter()))
-            else:
-                real = _recording_cursor_info(tag + "-before")
-                source = self._visible_cursor_source(real.hCursor, self.cursor_source)
-                handle = self.factory.copy(source)
-                self._show_proxy(handle, tag)
-                now = wt.POINT()
-                if (user32.GetCursorPos(ctypes.byref(now)) and
-                        not self.zone.contains(now.x, now.y)):
-                    self._notify_frame(handle, tag + "-visible", 0.020)
-                    self.system_guard.restore()
-                    self.mag_hide(False)
-        except Exception as exc:
-            _log_cursor(f"最终状态校正失败：{exc!r}；由后续越界或退出恢复兜底")
-        finally:
-            self._park_persistent_proxy(expected)
-        now = wt.POINT()
-        if (attempt < 2 and self.inside == expected and
-                user32.GetCursorPos(ctypes.byref(now)) and
-                self.zone.contains(now.x, now.y) == expected):
-            self.reconcile_due = time.perf_counter() + 0.100
 
     def close(self):
         self._release_entry_brake("录屏指针守卫退出")
@@ -3032,12 +2901,9 @@ class _PrecisionEntryWatcher:
                     cursor_info = CURSORINFO()
                     cursor_info.cbSize = ctypes.sizeof(cursor_info)
                     info_ok = bool(user32.GetCursorInfo(ctypes.byref(cursor_info)))
-                    local = user32.GetCursor()
                     cursor_state = (
                         cursor_info.hCursor if info_ok else 0,
-                        cursor_info.flags if info_ok else 0,
-                        int(local or 0),
-                        point.x, point.y)
+                        cursor_info.flags if info_ok else 0)
                     if cursor_state != self.lab.transition_last_state:
                         self.lab._log_cursor_state(
                             f"{self.lab.transition_watch_tag}-watch")
@@ -3109,8 +2975,7 @@ class RecordingCursorGuard:
 
     @property
     def roles_transparent(self):
-        # 兼容 tooltip 防护命名：现在透明由 proxy 与 Magnification 协同，
-        # 不再修改系统 cursor 角色。
+        # 兼容 tooltip 防护命名：proxy、Magnification 与透明系统角色协同隐藏。
         return bool(self._lab is not None and
                     (self._lab.inside or self._lab.armed))
 

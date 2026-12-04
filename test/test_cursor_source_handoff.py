@@ -109,6 +109,14 @@ class CursorSourceHandoffTests(unittest.TestCase):
                 "wait-recover", "late-wait-guard"):
             self.assertNotIn(forbidden, transitions)
 
+    def test_removed_experiments_do_not_return(self):
+        source = (ROOT / "livezoom.test.py").read_text(encoding="utf-8")
+        for forbidden in (
+                "_attach_input_thread", "_detach_input_thread",
+                "AttachThreadInput", "maybe_reconcile",
+                "reconcile_due", "PROBE_SETTLE_STABLE"):
+            self.assertNotIn(forbidden, source)
+
 
 if __name__ == "__main__":
     unittest.main()
