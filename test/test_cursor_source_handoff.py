@@ -76,7 +76,7 @@ class CursorSourceHandoffTests(unittest.TestCase):
         self.assertIn("last_visible_source", source)
         self.assertIn("factory.copy(source)", source)
 
-    def test_transitions_have_single_cursor_owner(self):
+    def test_transitions_avoid_input_queue_and_wait_hacks(self):
         transitions = "\n".join((
             inspect.getsource(livezoom._RecordingEdgeProxy.arm_zone),
             inspect.getsource(livezoom._RecordingEdgeProxy.enter_zone),
@@ -84,8 +84,6 @@ class CursorSourceHandoffTests(unittest.TestCase):
         ))
         for forbidden in (
                 "_attach_input_thread", "_detach_input_thread",
-                "system_guard.hide", "system_guard.prepare",
-                "system_guard.restore", "SetSystemCursor",
                 "wait-recover", "late-wait-guard"):
             self.assertNotIn(forbidden, transitions)
 

@@ -2487,6 +2487,7 @@ class _RecordingEdgeProxy:
             source = self._visible_cursor_source(real.hCursor, self.cursor_source)
             self.set_cursor_override(source)
             frames = [self.factory.copy(source), self.factory.transparent_copy()]
+            self.system_guard.prepare()
             self._show_proxy(frames[0], tag, show=True, hit=False, watch_entry=True)
             self.prepared_frames = frames
             self.armed = True
@@ -2563,6 +2564,8 @@ class _RecordingEdgeProxy:
             # proxy 命中时由 proxy 独占系统 cursor；Magnification 负责隐藏真实指针。
             user32.SetCursor(frames[start_index])
             self._log_cursor_state(tag + "-transparent-current")
+            self.system_guard.hide()
+            self._log_cursor_state(tag + "-roles-hidden")
             # nudge 后的 WM_SETCURSOR 仍保留；这里只保证入圈首帧不等待异步消息才改变形态。
             j2 = self.factory.transparent_copy()
             for index in range(start_index, len(frames)):
@@ -2601,6 +2604,10 @@ class _RecordingEdgeProxy:
         except Exception as exc:
             self._release_entry_brake("进入异常，提前放行")
             _log_cursor(f"proxy[{tag}] 进入增强失败：{exc!r}；保留持续隐藏")
+            try:
+                self.system_guard.hide()
+            except Exception as system_exc:
+                _log_cursor(f"SetSystemCursor 回退失败：{system_exc!r}")
             self.mag_hide(True)
         finally:
             self._log_cursor_state(tag + "-before-park")
@@ -2673,6 +2680,8 @@ class _RecordingEdgeProxy:
                                accept_equivalent=True)
             self._log_cursor_state(tag + "-previsible")
             visible_handle = self.last_notify_handle or visible_copy
+            self.system_guard.restore()
+            self._log_cursor_state(tag + "-roles-restored")
             # proxy 仍命中时提交可见形态；park 后由目标窗口重新获得 cursor 所有权。
             user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, visible_handle)
             user32.SetCursor(visible_handle)
@@ -2714,6 +2723,10 @@ class _RecordingEdgeProxy:
             self._release_entry_brake("出圈可见切换已完成")
         except Exception as exc:
             _log_cursor(f"proxy[{tag}] 恢复通知失败：{exc!r}；交还目标窗口")
+            try:
+                self.system_guard.restore()
+            except Exception as system_exc:
+                _log_cursor(f"SetSystemCursor 恢复重试失败：{system_exc!r}")
             self.mag_hide(False)
         finally:
             self._log_cursor_state(tag + "-before-park")
