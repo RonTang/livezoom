@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.26"
+__version__ = "0.34.25"
 
 import base64
 import ctypes
@@ -2113,18 +2113,10 @@ class _RecordingEdgeProxy:
             f"global_after=0x{self._global_cursor_handle():X}")
 
     def mag_hide(self, hide):
-        # MagShowSystemCursor 由 AsyncWindowFilter 执行；隐藏请求必须在 proxy
-        # 接管前送达，否则角色切换的数毫秒会先显示旧系统 cursor。
+        # MagInitialize/MagShowSystemCursor 仍由正式版 AsyncWindowFilter 统一管理；
+        # 这里只记录实验状态，绝不从 proxy 线程重复初始化 Magnification。
         if self.mag_hidden != hide:
             self.mag_hidden = hide
-            if (self.cursor_show_event is not None and
-                    self.cursor_hide_request is not None and
-                    self.cursor_event is not None):
-                if hide:
-                    self.cursor_show_event.clear()
-                self.cursor_hide_request[0] = hide
-                self.cursor_event.set()
-                _recording_pump_messages(0.002)
             _log_cursor(f"Magnification 主程序请求状态={'隐藏' if hide else '显示'}")
 
     @staticmethod
