@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.25"
+__version__ = "0.34.27"
 
 import base64
 import ctypes
@@ -2291,6 +2291,27 @@ class _RecordingEdgeProxy:
         user32.SetCursor(cursor_handle)
         _log_cursor(f"proxy[{tag}] 驻留窗口转为可命中")
 
+    def _prime_proxy_cursor(self, cursor_handle, tag):
+        """在边界锁内微移一次，强制系统向已命中的 proxy 派发 WM_SETCURSOR。"""
+        point = wt.POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            return False
+        user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, cursor_handle)
+        user32.SetCursor(cursor_handle)
+        user32.SetCursorPos(point.x + 1, point.y)
+        _recording_pump_messages(0.001)
+        user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, cursor_handle)
+        user32.SetCursor(cursor_handle)
+        user32.SetCursorPos(point.x, point.y)
+        _recording_pump_messages(0.001)
+        info = _recording_cursor_info(tag)
+        matched = self._cursor_matches(
+            info.hCursor, cursor_handle, allow_equivalent=True)
+        _log_cursor(
+            f"proxy[{tag}] SetCursorPos-prime desired=0x{cursor_handle:X} "
+            f"global=0x{int(info.hCursor or 0):X} match={matched}")
+        return matched
+
     def _notify_frame(self, handle, tag, hold, nudge_dx=1, sync_after_nudge=False,
                       wait_cursor_event=False, retry_handle=None, issue_nudge=True,
                       confirm_hold=0.008, accept_equivalent=False):
@@ -2561,6 +2582,8 @@ class _RecordingEdgeProxy:
                 start_index = 0
                 self._show_proxy(frames[0], tag)
             self._log_cursor_state(tag + "-proxy-hit")
+            self._prime_proxy_cursor(
+                frames[start_index], tag + "-SetCursorPos-prime")
             # SetCursor(NULL) 直接提交“无指针”状态；透明副本用于后续 WM_SETCURSOR。
             user32.SetCursor(None)
             self._log_cursor_state(tag + "-transparent-current")
@@ -2672,6 +2695,8 @@ class _RecordingEdgeProxy:
             else:
                 self._show_proxy(visible_copy, tag + "-visible-handoff")
             self._log_cursor_state(tag + "-visible-handoff")
+            self._prime_proxy_cursor(
+                visible_copy, tag + "-visible-SetCursorPos-prime")
             # 系统角色仍透明时先提交 proxy 目标形态，避免恢复角色时目标窗口的
             # 默认箭头进入 visible 之前的观察窗口。
             self._notify_frame(visible_copy, tag + "-previsible", 0,

@@ -162,6 +162,7 @@ Use `Ctrl+Alt+H` to toggle visibility and `Ctrl+Alt+M` to wake the lens during a
 ## 更新日志
 
 ```text
+0.34.27 验证 SetCursorPos 成对微移能否强制 proxy 接收真实 WM_SETCURSOR；相比 SendInput nudge 不经过注入输入过滤，移动范围受 3×3 边界锁约束
 0.34.25 撤回未生效的成对 nudge；proxy 命中后直接 SetCursor(NULL) 提交无指针状态，再按透明类 cursor 继续处理 WM_SETCURSOR
 0.34.24 修复 proxy 已命中但全局 cursor 仍停留在旧形态：入圈透明首帧和出圈可见首帧各执行一次成对 1px nudge，强制 WM_SETCURSOR 立即走命中 proxy，随后恢复原坐标
 0.34.23 修复录屏可见模式进出边界偶发默认箭头：入圈先确认 proxy 透明 cursor 生效再隐藏系统角色；出圈直接建立可见 proxy，移除透明命中到可见副本之间的交接空窗
