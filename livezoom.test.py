@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.28"
+__version__ = "0.34.37"
 
 import base64
 import ctypes
@@ -1566,6 +1566,7 @@ class CursorCtx:
 RECORDING_PROXY_SIZE = 96
 ENTRY_BRAKE_DURATION = 0.080
 EXIT_BRAKE_DURATION = 0.075
+EXIT_ARROW_RESTORE_DELAY = 0.020
 ENTRY_EDGE_MAX_DEPTH = 3
 WATCH_INTERVAL_SECONDS = 0.0005
 WATCH_VELOCITY_WINDOW = 0.006
@@ -1951,6 +1952,7 @@ class _RecordingEdgeProxy:
         self.entry_brake_predictive = False
         self.entry_brake_origin = None
         self.entry_brake_deadline = None
+        self.entry_brake_manual = False
         self.brake_lock = threading.RLock()
         self.zone = _LensZone()
         self.transition_count = 0
@@ -1998,6 +2000,13 @@ class _RecordingEdgeProxy:
         expected_source = self.factory.base_source(expected)
         current_source = self._visible_cursor_source(current, self.cursor_source)
         return bool(expected_source and current_source == expected_source)
+
+    def _is_arrow_source(self, source):
+        arrow_source = self.system_guard.role_sources.get(32512)
+        if not source or not arrow_source:
+            return False
+        return (self.factory.base_source(source) ==
+                self.factory.base_source(arrow_source))
 
     def set_cursor_override(self, source):
         if source:
@@ -2168,6 +2177,7 @@ class _RecordingEdgeProxy:
                 return
             self.entry_brake_active = True
             self.entry_brake_predictive = False
+            self.entry_brake_manual = False
             self.entry_brake_origin = "rapid_reentry" if rapid_reentry is not None else "entry_edge"
             self.entry_brake_deadline = time.perf_counter() + ENTRY_BRAKE_DURATION
             _log_cursor(f"进入补救锁：pos=({point.x},{point.y})，3x3px，"
@@ -2185,6 +2195,7 @@ class _RecordingEdgeProxy:
                 return
             self.entry_brake_active = True
             self.entry_brake_predictive = True
+            self.entry_brake_manual = False
             self.entry_brake_origin = "predictive"
             self.entry_brake_deadline = time.perf_counter() + ENTRY_BRAKE_DURATION
             _log_cursor(f"预测走廊启动：speed={speed:.0f}px/s，ttc={ttc * 1000:.2f}ms，"
@@ -2204,8 +2215,9 @@ class _RecordingEdgeProxy:
                 return
             self.entry_brake_active = True
             self.entry_brake_predictive = False
+            self.entry_brake_manual = True
             self.entry_brake_origin = "exit_handoff"
-            self.entry_brake_deadline = time.perf_counter() + EXIT_BRAKE_DURATION
+            self.entry_brake_deadline = None
             _log_cursor(f"出圈交接锁：pos=({point.x},{point.y})，3x3px，来源={source}")
 
     def _release_entry_brake(self, reason):
@@ -2217,6 +2229,7 @@ class _RecordingEdgeProxy:
                 self.entry_brake_predictive = False
                 self.entry_brake_origin = None
                 self.entry_brake_deadline = None
+                self.entry_brake_manual = False
                 _log_cursor(f"进入刹车释放：{reason}")
             else:
                 _log_cursor(f"进入刹车释放失败 err={ctypes.get_last_error()}；稍后重试（{reason}）")
@@ -2227,7 +2240,9 @@ class _RecordingEdgeProxy:
                 return
             if self._mouse_button_down() and self.entry_brake_origin != "exit_handoff":
                 self._release_entry_brake("检测到鼠标键按下，提前放行")
-            elif time.perf_counter() >= self.entry_brake_deadline:
+            elif (not self.entry_brake_manual and
+                  self.entry_brake_deadline is not None and
+                  time.perf_counter() >= self.entry_brake_deadline):
                 self._release_entry_brake("锁定时长结束")
 
     def _pump_entry_brake(self, duration):
@@ -2572,6 +2587,8 @@ class _RecordingEdgeProxy:
         self.reconcile_due = None
 
     def enter_zone(self):
+        if self.entry_brake_active and self.entry_brake_manual:
+            self._release_entry_brake("重新进入，取消出圈交接锁")
         self._start_entry_brake()
         self.transition_count += 1
         self.show_allowed = False
@@ -2653,6 +2670,8 @@ class _RecordingEdgeProxy:
         finally:
             self._log_cursor_state(tag + "-before-park")
             if (self.entry_brake_active and
+                    not self.entry_brake_manual and
+                    self.entry_brake_deadline is not None and
                     time.perf_counter() >= self.entry_brake_deadline):
                 self._release_entry_brake("进入流程收尾")
             self._park_persistent_proxy(True)
@@ -2690,6 +2709,7 @@ class _RecordingEdgeProxy:
         visible_copy = None
         parked_visible = None
         visible_handle = None
+        defer_arrow = False
         try:
             # 进出仍是同一个 IBeam/Hand 时，目标窗口没有形态变化；继续使用
             # 隐藏前记录的真实源，创建同图像、不同 HCURSOR 的可见副本。
@@ -2721,7 +2741,10 @@ class _RecordingEdgeProxy:
                                accept_equivalent=True)
             self._log_cursor_state(tag + "-previsible")
             visible_handle = self.last_notify_handle or visible_copy
-            self.system_guard.restore()
+            defer_arrow = (32512 in self.system_guard.dirty and
+                           not self._is_arrow_source(source))
+            self.system_guard.restore(
+                defer_roles={32512} if defer_arrow else ())
             self._log_cursor_state(tag + "-roles-restored")
             # proxy 仍命中时提交可见形态；park 后由目标窗口重新获得 cursor 所有权。
             user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, visible_handle)
@@ -2760,8 +2783,6 @@ class _RecordingEdgeProxy:
             self.mag_hide(False)
             self._log_cursor_state(tag + "-visible-hold-done")
             _log_cursor(f"离开可见恢复完成：{(time.perf_counter() - leave_started) * 1000:.1f}ms")
-            # 可见交接已经完成，立即放行鼠标移动。
-            self._release_entry_brake("出圈可见切换已完成")
         except Exception as exc:
             _log_cursor(f"proxy[{tag}] 恢复通知失败：{exc!r}；交还目标窗口")
             try:
@@ -2772,10 +2793,21 @@ class _RecordingEdgeProxy:
         finally:
             self._log_cursor_state(tag + "-before-park")
             self.show_allowed = True
-            self._release_entry_brake("出圈可见切换已完成")
-            self._park_persistent_proxy(
-                False, source or self.cursor_source,
-                prepared_handle=parked_visible)
+            try:
+                self._park_persistent_proxy(
+                    False, source or self.cursor_source,
+                    prepared_handle=parked_visible)
+                if defer_arrow and 32512 in self.system_guard.dirty:
+                    _log_cursor(
+                        f"Arrow role 延迟恢复：{EXIT_ARROW_RESTORE_DELAY * 1000:.0f}ms")
+                    if self.entry_brake_active:
+                        self._pump_entry_brake(EXIT_ARROW_RESTORE_DELAY)
+                    else:
+                        _recording_pump_messages(EXIT_ARROW_RESTORE_DELAY)
+                    self.system_guard.restore()
+                    self._log_cursor_state(tag + "-roles-final")
+            finally:
+                self._release_entry_brake("出圈交接已完成")
             self._log_cursor_state(tag + "-after-park")
             self.exit_watch_active = False
             self.inside = False

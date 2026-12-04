@@ -76,6 +76,28 @@ class CursorSourceHandoffTests(unittest.TestCase):
         self.assertIn("last_visible_source", source)
         self.assertIn("factory.copy(source)", source)
 
+    def test_exit_defers_fallback_arrow_until_after_park(self):
+        source = inspect.getsource(livezoom._RecordingEdgeProxy.leave_zone)
+        self.assertIn("defer_roles={32512}", source)
+        self.assertIn("EXIT_ARROW_RESTORE_DELAY", source)
+        park = source.index("_park_persistent_proxy")
+        delayed_restore = source.index("self.system_guard.restore()", park)
+        release = source.index('_release_entry_brake("出圈交接已完成")')
+        self.assertLess(park, delayed_restore)
+        self.assertLess(delayed_restore, release)
+
+    def test_exit_brake_is_manually_released(self):
+        start = inspect.getsource(livezoom._RecordingEdgeProxy._start_exit_brake)
+        service = inspect.getsource(
+            livezoom._RecordingEdgeProxy._service_entry_brake)
+        enter = inspect.getsource(livezoom._RecordingEdgeProxy.enter_zone)
+        self.assertIn("entry_brake_manual = True", start)
+        self.assertIn("not self.entry_brake_manual", service)
+        self.assertIn("self.entry_brake_deadline is not None", service)
+        self.assertIn(
+            "self._release_entry_brake(\"重新进入，取消出圈交接锁\")",
+            enter)
+
     def test_transitions_avoid_input_queue_and_wait_hacks(self):
         transitions = "\n".join((
             inspect.getsource(livezoom._RecordingEdgeProxy.arm_zone),
