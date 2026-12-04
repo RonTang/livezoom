@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.21"
+__version__ = "0.34.22"
 
 import base64
 import ctypes
@@ -1958,10 +1958,6 @@ class _RecordingEdgeProxy:
         self.exit_watch_active = False
         self.show_allowed = True
         self.last_notify_handle = None
-        self.late_wait_guard_until = 0.0
-        self.late_wait_guard_handle = None
-        self.late_wait_guard_attempts = 0
-        self.late_wait_guard_last_attempt = 0.0
 
     def attach_zone(self, zone):
         if zone.key != self.zone.key:
@@ -2024,49 +2020,6 @@ class _RecordingEdgeProxy:
                     user32.GetClassLongPtrW(self.proxy, GCLP_HCURSOR) == previous):
                 user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, handle)
         self.set_cursor_override(source)
-
-    def _disarm_late_wait_guard(self):
-        self.late_wait_guard_until = 0.0
-        self.late_wait_guard_handle = None
-        self.late_wait_guard_attempts = 0
-        self.late_wait_guard_last_attempt = 0.0
-
-    def _arm_late_wait_guard(self, handle):
-        if not handle:
-            self._disarm_late_wait_guard()
-            return
-        self.late_wait_guard_until = time.perf_counter() + 0.300
-        self.late_wait_guard_handle = handle
-        self.late_wait_guard_attempts = 0
-        self.late_wait_guard_last_attempt = 0.0
-
-    def service_late_wait_guard(self):
-        if self.late_wait_guard_handle is None:
-            return
-        now = time.perf_counter()
-        if self.inside or now >= self.late_wait_guard_until:
-            self._disarm_late_wait_guard()
-            return
-        info = CURSORINFO()
-        info.cbSize = ctypes.sizeof(info)
-        if not user32.GetCursorInfo(ctypes.byref(info)):
-            return
-        wait_handle = user32.LoadCursorW(None, wt.LPCWSTR(32514))
-        if info.hCursor != wait_handle:
-            return
-        if (self.late_wait_guard_attempts >= 3 or
-                now - self.late_wait_guard_last_attempt < 0.020):
-            return
-        self.late_wait_guard_last_attempt = now
-        self.late_wait_guard_attempts += 1
-        attached = self._attach_input_thread("late-wait-guard")
-        corrected = attached is not None
-        if corrected:
-            user32.SetCursor(self.late_wait_guard_handle)
-        self._detach_input_thread(attached, "late-wait-guard")
-        _log_cursor(
-            f"late-wait-guard attempt={self.late_wait_guard_attempts} "
-            f"ok={corrected} target_global=0x{info.hCursor:X}")
 
     def _global_cursor_handle(self):
         info = CURSORINFO()
@@ -2534,7 +2487,6 @@ class _RecordingEdgeProxy:
             source = self._visible_cursor_source(real.hCursor, self.cursor_source)
             self.set_cursor_override(source)
             frames = [self.factory.copy(source), self.factory.transparent_copy()]
-            self.system_guard.prepare()
             self._show_proxy(frames[0], tag, show=True, hit=False, watch_entry=True)
             self.prepared_frames = frames
             self.armed = True
@@ -2564,7 +2516,6 @@ class _RecordingEdgeProxy:
             self._park_persistent_proxy(False)
 
     def disarm_zone(self, reason):
-        self._disarm_late_wait_guard()
         self._release_entry_brake(reason)
         self._destroy_proxy("disarm")
         self.prepared_frames = None
@@ -2583,7 +2534,6 @@ class _RecordingEdgeProxy:
         self.reconcile_due = None
 
     def enter_zone(self):
-        self._disarm_late_wait_guard()
         self._start_entry_brake()
         self.transition_count += 1
         self.show_allowed = False
@@ -2598,13 +2548,7 @@ class _RecordingEdgeProxy:
         source = self._visible_cursor_source(real.hCursor, self.cursor_source)
         self.set_cursor_override(source)
         self.mag_hide(True)
-        attached_input = None
         try:
-            # 过渡阶段临时共享输入队列，确保 proxy 的 WM_SETCURSOR 真正更新
-            # 全局指针；结束时会立即 detach，避免长期附着影响目标线程。
-            attached_input = self._attach_input_thread(
-                tag + "-before-handoff")
-            self._log_cursor_state(tag + "-after-attach")
             fast_path = bool(self.armed and self.proxy is not None and self.prepared_frames)
             if fast_path:
                 frames = self.prepared_frames
@@ -2616,12 +2560,9 @@ class _RecordingEdgeProxy:
                 start_index = 0
                 self._show_proxy(frames[0], tag)
             self._log_cursor_state(tag + "-proxy-hit")
-            # 先用命中 proxy 的透明 cursor 建立遮罩，再透明化系统角色。角色切换
-            # 需要约数毫秒，若放在前面会在这段时间暴露默认箭头。
+            # proxy 命中时由 proxy 独占系统 cursor；Magnification 负责隐藏真实指针。
             user32.SetCursor(frames[start_index])
             self._log_cursor_state(tag + "-transparent-current")
-            self.system_guard.hide()
-            self._log_cursor_state(tag + "-roles-hidden")
             # nudge 后的 WM_SETCURSOR 仍保留；这里只保证入圈首帧不等待异步消息才改变形态。
             j2 = self.factory.transparent_copy()
             for index in range(start_index, len(frames)):
@@ -2660,20 +2601,13 @@ class _RecordingEdgeProxy:
         except Exception as exc:
             self._release_entry_brake("进入异常，提前放行")
             _log_cursor(f"proxy[{tag}] 进入增强失败：{exc!r}；保留持续隐藏")
-            try:
-                self.system_guard.hide()
-            except Exception as system_exc:
-                _log_cursor(f"SetSystemCursor 回退失败：{system_exc!r}")
             self.mag_hide(True)
         finally:
             self._log_cursor_state(tag + "-before-park")
             if (self.entry_brake_active and
                     time.perf_counter() >= self.entry_brake_deadline):
                 self._release_entry_brake("进入流程收尾")
-            try:
-                self._park_persistent_proxy(True)
-            finally:
-                self._detach_input_thread(attached_input, tag)
+            self._park_persistent_proxy(True)
             self._log_cursor_state(tag + "-after-park")
             self.inside = True
             self._log_cursor_state(tag + "-done")
@@ -2699,9 +2633,6 @@ class _RecordingEdgeProxy:
         self.transition_last_state = None
         self.trace_wndproc = True
         self._log_cursor_state(tag + "-start")
-        attached_input = self._attach_input_thread(
-            tag + "-before-handoff")
-        self._log_cursor_state(tag + "-after-attach")
         self._start_exit_brake("主循环离开检测")
         self.exit_watch_active = True
         self.show_allowed = False
@@ -2742,12 +2673,7 @@ class _RecordingEdgeProxy:
                                accept_equivalent=True)
             self._log_cursor_state(tag + "-previsible")
             visible_handle = self.last_notify_handle or visible_copy
-            # AttachThreadInput 的 detach 可能让系统短暂提交 IDC_WAIT。Wait 角色
-            # 暂时保持透明，待 detach 和目标窗口交接完成后再恢复。
-            self.system_guard.restore(defer_roles={32514})
-            self._log_cursor_state(tag + "-roles-restored")
-            # restore() 会重新发布真实系统角色；不再产生鼠标 nudge，只把已经
-            # 提交的 proxy 形态同步回全局，并在最多 2 ms 内确认。
+            # proxy 仍命中时提交可见形态；park 后由目标窗口重新获得 cursor 所有权。
             user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, visible_handle)
             user32.SetCursor(visible_handle)
             restore_deadline = time.perf_counter() + 0.002
@@ -2784,53 +2710,18 @@ class _RecordingEdgeProxy:
             self.mag_hide(False)
             self._log_cursor_state(tag + "-visible-hold-done")
             _log_cursor(f"离开可见恢复完成：{(time.perf_counter() - leave_started) * 1000:.1f}ms")
-            # 可见交接已经完成，后续 Wait 修正是异步收尾，不应继续冻结鼠标。
+            # 可见交接已经完成，立即放行鼠标移动。
             self._release_entry_brake("出圈可见切换已完成")
         except Exception as exc:
-            _log_cursor(f"proxy[{tag}] 恢复通知失败：{exc!r}；强制恢复系统光标")
-            try:
-                self.system_guard.restore()
-            except Exception as system_exc:
-                _log_cursor(f"SetSystemCursor 恢复重试失败：{system_exc!r}")
+            _log_cursor(f"proxy[{tag}] 恢复通知失败：{exc!r}；交还目标窗口")
             self.mag_hide(False)
         finally:
             self._log_cursor_state(tag + "-before-park")
             self.show_allowed = True
             self._release_entry_brake("出圈可见切换已完成")
-            try:
-                self._park_persistent_proxy(
-                    False, source or self.cursor_source,
-                    prepared_handle=parked_visible)
-            finally:
-                wait_handle = user32.LoadCursorW(
-                    None, wt.LPCWSTR(32514))
-                correction_handle = (
-                    visible_handle or parked_visible or self.last_notify_handle)
-                corrections = 0
-                self._detach_input_thread(attached_input, tag)
-                recovery_attached = None
-                correction_deadline = time.perf_counter() + 0.024
-                while (correction_handle != wait_handle and
-                       time.perf_counter() < correction_deadline):
-                    _recording_pump_messages(0.001)
-                    info = CURSORINFO()
-                    info.cbSize = ctypes.sizeof(info)
-                    if (user32.GetCursorInfo(ctypes.byref(info)) and
-                            info.hCursor == wait_handle):
-                        corrections += 1
-                        if recovery_attached is None:
-                            recovery_attached = self._attach_input_thread(
-                                tag + "-wait-recover")
-                        if recovery_attached is not None:
-                            user32.SetCursor(correction_handle)
-                self._detach_input_thread(
-                    recovery_attached, tag + "-wait-recover")
-                _log_cursor(
-                    f"出圈 Wait 检测覆盖[{tag}] corrections={corrections}")
-                if self.system_guard.active:
-                    self.system_guard.restore()
-                    self._log_cursor_state(tag + "-roles-final")
-                self._arm_late_wait_guard(correction_handle)
+            self._park_persistent_proxy(
+                False, source or self.cursor_source,
+                prepared_handle=parked_visible)
             self._log_cursor_state(tag + "-after-park")
             self.exit_watch_active = False
             self.inside = False
@@ -2905,7 +2796,6 @@ class _RecordingEdgeProxy:
             self.reconcile_due = time.perf_counter() + 0.100
 
     def close(self):
-        self._disarm_late_wait_guard()
         self._release_entry_brake("录屏指针守卫退出")
         self._destroy_proxy("close")
         try:
@@ -3131,7 +3021,10 @@ class RecordingCursorGuard:
 
     @property
     def roles_transparent(self):
-        return bool(self._lab is not None and self._lab.system_guard.active)
+        # 兼容 tooltip 防护命名：现在透明由 proxy 与 Magnification 协同，
+        # 不再修改系统 cursor 角色。
+        return bool(self._lab is not None and
+                    (self._lab.inside or self._lab.armed))
 
     @property
     def transition_active(self):
@@ -3275,7 +3168,6 @@ class RecordingCursorGuard:
                         left_was_down = left_down
                         lab._service_entry_brake()
                         lab.maintain_preparation()
-                        lab.service_late_wait_guard()
                     if lab.inside or lab.armed or lab.proxy is not None:
                         lab.refresh_cursor_override()
                 except Exception as exc:

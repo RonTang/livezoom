@@ -162,6 +162,7 @@ Use `Ctrl+Alt+H` to toggle visibility and `Ctrl+Alt+M` to wake the lens during a
 ## 更新日志
 
 ```text
+0.34.22 录屏可见模式恢复单一 cursor 所有权：过渡流程不再 AttachThreadInput、不再 SetSystemCursor 替换系统角色，也不再做 detach 后 Wait 覆盖；proxy 仅在命中期间控制指针，park 后交还目标窗口，Magnification 负责系统指针显隐
 0.29.2 恢复抓屏、滤镜、状态、托盘及 WGC 工作线程入口的 Per-Monitor V2 切换：实测当前 Python 清单将进程默认锁为 V1，进程级设置返回 ACCESS_DENIED，pyminiwebview 的线程回退只覆盖 UI 线程，新建工作线程仍为 V1
 0.29.0 WGC 改为跟随指针所在显示器动态切换会话，支持指针与放大镜分属双屏及不同 DPI；截区限制在指针屏幕内并固定输出尺寸；拖动改用物理指针坐标，移除启动时缓存的 DPI 换算
 0.28.1 修复 Windows 11 关闭按钮工具提示闪烁：系统真实指针隐藏改用 MagShowSystemCursor，不再替换透明光标；WinEvent 在提示出现时立即恢复镜头 Z 序，避免正常提示与放大提示长期并存；Magnification 初始化、滤镜与指针切换统一由后台线程管理，移出时通过 SPI_SETCURSORS 重载并刷新指针，保留录屏可见模式兼容
