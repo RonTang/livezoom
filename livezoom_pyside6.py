@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.23"
+__version__ = "0.37.24"
 
 import base64
 import ctypes
@@ -3168,6 +3168,8 @@ class RecordingCursorGuard:
             self._ready.set()
             left_was_down = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
             left_session_active = False
+            next_hidden_reassert = 0.0
+            hidden_reassert_logged = False
             while True:
                 with self._condition:
                     if not self._running:
@@ -3210,6 +3212,18 @@ class RecordingCursorGuard:
                         left_was_down = left_down
                         lab._service_entry_brake()
                         lab.maintain_preparation()
+                        # 稳定镜内每 16ms 兜底提交无指针，覆盖目标窗口迟到的
+                        # WM_SETCURSOR；进出交接期间跳过，避免破坏可见 cursor。
+                        now = time.perf_counter()
+                        if (lab.inside and not lab.transition_watch_active and
+                                now >= next_hidden_reassert):
+                            user32.SetCursor(None)
+                            next_hidden_reassert = now + 0.016
+                            if not hidden_reassert_logged:
+                                hidden_reassert_logged = True
+                                _log_cursor("镜内隐藏看门狗已启用")
+                        elif not lab.inside:
+                            hidden_reassert_logged = False
                     if lab.inside or lab.armed or lab.proxy is not None:
                         lab.refresh_cursor_override()
                 except Exception as exc:
