@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.26"
+__version__ = "0.37.27"
 
 import base64
 import ctypes
@@ -2150,11 +2150,10 @@ class _RecordingEdgeProxy:
             f"class_cursor=0x{int(proxy_cursor or 0):X} "
             f"inside={self.inside} armed={self.armed}")
 
-    def mag_hide(self, hide, force=False):
+    def mag_hide(self, hide):
         # MagShowSystemCursor 由 AsyncWindowFilter 执行。进入前等待隐藏确认，
         # 避免 proxy 与角色切换发生在系统指针仍可见的窗口内。
-        confirmed = True
-        if force or self.mag_hidden != hide:
+        if self.mag_hidden != hide:
             self.mag_hidden = hide
             if (self.cursor_hide_request is not None and
                     self.cursor_event is not None):
@@ -2163,11 +2162,9 @@ class _RecordingEdgeProxy:
                 self.cursor_hide_request[0] = hide
                 self.cursor_event.set()
                 if hide and self.cursor_hide_event is not None:
-                    confirmed = self.cursor_hide_event.wait(0.040)
-                    if not confirmed:
+                    if not self.cursor_hide_event.wait(0.020):
                         _log_cursor("Magnification 隐藏确认超时")
             _log_cursor(f"Magnification 主程序请求状态={'隐藏' if hide else '显示'}")
-        return confirmed
 
     @staticmethod
     def _mouse_button_down():
@@ -2346,7 +2343,6 @@ class _RecordingEdgeProxy:
                             point.y - RECORDING_PROXY_SIZE // 2,
                             RECORDING_PROXY_SIZE, RECORDING_PROXY_SIZE,
                             SWP_NOACTIVATE | 0x0020)
-        user32.ShowWindow(self.proxy, 5)
         user32.SetCursor(cursor_handle)
         _log_cursor(f"proxy[{tag}] 驻留窗口转为可命中")
 
@@ -2370,18 +2366,6 @@ class _RecordingEdgeProxy:
             f"proxy[{tag}] SetCursorPos-prime desired=0x{cursor_handle:X} "
             f"global=0x{int(info.hCursor or 0):X} match={matched}")
         return matched
-
-    def _reassert_target_cursor_hidden(self, tag):
-        """Make the target window re-read the transparent system cursor role."""
-        if self._mouse_button_down():
-            user32.SetCursor(None)
-            return
-        _recording_nudge(1)
-        _recording_pump_messages(0.001)
-        _recording_nudge(-1)
-        _recording_pump_messages(0.001)
-        user32.SetCursor(None)
-        self._log_cursor_state(tag + "-post-park-null")
 
     def _notify_frame(self, handle, tag, hold, nudge_dx=1, sync_after_nudge=False,
                       wait_cursor_event=False, retry_handle=None, issue_nudge=True,
@@ -2579,7 +2563,7 @@ class _RecordingEdgeProxy:
             self.set_cursor_override(source)
             frames = [self.factory.copy(source), self.factory.transparent_copy()]
             self.system_guard.prepare()
-            self._show_proxy(frames[0], tag, show=False, hit=False, watch_entry=True)
+            self._show_proxy(frames[0], tag, show=True, hit=False, watch_entry=True)
             self.prepared_frames = frames
             self.armed = True
             _log_cursor(f"全程预准备完成：proxy 可见但命中穿透，hwnd=0x{self.proxy:X}")
@@ -2637,12 +2621,7 @@ class _RecordingEdgeProxy:
         real = _recording_cursor_info(tag + "-before")
         source = self._visible_cursor_source(real.hCursor, self.cursor_source)
         self.set_cursor_override(source)
-        # 高频边沿线程一旦确认进入，先立即提交无指针状态。不能等 Mag 确认、
-        # proxy 激活和系统角色透明化全部完成，否则录屏器会多采到几帧真实指针。
-        user32.SetCursor(None)
-        self._log_cursor_state(tag + "-native-null")
-        # 每次进入都强制重新提交，不能因为上一笔事务缓存为 True 就跳过。
-        self.mag_hide(True, force=True)
+        self.mag_hide(True)
         try:
             fast_path = bool(self.armed and self.proxy is not None and self.prepared_frames)
             if fast_path:
@@ -2682,9 +2661,6 @@ class _RecordingEdgeProxy:
             # 反过来会在角色切换的数毫秒内暴露 DefWindowProc 的默认箭头。
             self.system_guard.hide()
             self._log_cursor_state(tag + "-roles-hidden")
-            # 系统角色与 Magnification 都完成后再次提交无指针，覆盖目标窗口
-            # 在边界锁释放前后迟到的 WM_SETCURSOR。
-            user32.SetCursor(None)
             burst_started = time.perf_counter()
             if not (user32.GetAsyncKeyState(0x01) & 0x8000):
                 for burst_index, (handle, delta) in enumerate(
@@ -2716,10 +2692,8 @@ class _RecordingEdgeProxy:
                     not self.entry_brake_manual and
                     self.entry_brake_deadline is not None and
                     time.perf_counter() >= self.entry_brake_deadline):
-                _log_cursor(f"入圈超过锁定时长，解锁后执行 proxy 驻留 tag={tag}")
                 self._release_entry_brake("进入流程收尾")
             self._park_persistent_proxy(True)
-            self._reassert_target_cursor_hidden(tag)
             self._log_cursor_state(tag + "-after-park")
             self.inside = True
             self._log_cursor_state(tag + "-done")
@@ -3179,8 +3153,6 @@ class RecordingCursorGuard:
             self._ready.set()
             left_was_down = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
             left_session_active = False
-            next_hidden_reassert = 0.0
-            hidden_reassert_logged = False
             while True:
                 with self._condition:
                     if not self._running:
@@ -3223,18 +3195,6 @@ class RecordingCursorGuard:
                         left_was_down = left_down
                         lab._service_entry_brake()
                         lab.maintain_preparation()
-                        # 稳定镜内每 16ms 兜底提交无指针，覆盖目标窗口迟到的
-                        # WM_SETCURSOR；进出交接期间跳过，避免破坏可见 cursor。
-                        now = time.perf_counter()
-                        if (lab.inside and not lab.transition_watch_active and
-                                now >= next_hidden_reassert):
-                            user32.SetCursor(None)
-                            next_hidden_reassert = now + 0.016
-                            if not hidden_reassert_logged:
-                                hidden_reassert_logged = True
-                                _log_cursor("镜内隐藏看门狗已启用")
-                        elif not lab.inside:
-                            hidden_reassert_logged = False
                     if lab.inside or lab.armed or lab.proxy is not None:
                         lab.refresh_cursor_override()
                 except Exception as exc:
