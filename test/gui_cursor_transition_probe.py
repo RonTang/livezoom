@@ -245,10 +245,13 @@ def cursor_descriptor(handle: int) -> tuple[str, bool]:
 
 
 class CursorSampler(threading.Thread):
-    def __init__(self):
+    def __init__(self, proxy: int = 0):
         super().__init__(daemon=True)
         self.stop_event = threading.Event()
-        self.samples: list[tuple[float, int, int, str, bool, str]] = []
+        self.proxy = proxy
+        self.samples: list[
+            tuple[float, int, int, str, bool, str, str]
+        ] = []
 
     def run(self) -> None:
         last_state = None
@@ -270,12 +273,21 @@ class CursorSampler(threading.Thread):
                     target_class != (
                         last_sample_state[4] if last_sample_state else "")):
                 descriptor, transparent = cursor_descriptor(handle)
+                proxy_descriptor = ""
+                if self.proxy:
+                    proxy_cursor = int(
+                        user32.GetClassLongPtrW(self.proxy, -12) or 0)
+                    proxy_descriptor, proxy_transparent = cursor_descriptor(
+                        proxy_cursor)
+                    if proxy_transparent:
+                        proxy_descriptor = ""
                 sample_state = (
-                    handle, flags, descriptor, transparent, target_class)
+                    handle, flags, descriptor, transparent, target_class,
+                    proxy_descriptor)
                 if sample_state != last_sample_state:
                     self.samples.append((
                         now, handle, flags, descriptor, transparent,
-                        target_class))
+                        target_class, proxy_descriptor))
                     last_sample_state = sample_state
                 last_state = state
                 last_image_check = now
@@ -355,6 +367,29 @@ def wait_for_cursor(expected: int, timeout: float) -> int:
     return current_cursor()[0]
 
 
+def find_proxy(pid: int) -> int:
+    rows = []
+    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def collect(hwnd, _):
+        owner = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if (owner.value == pid and
+                class_name(hwnd).startswith("livezoom_edge_proxy_")):
+            rows.append(int(hwnd))
+        return True
+
+    callback = callback_type(collect)
+    user32.EnumWindows(callback, 0)
+    return rows[-1] if rows else 0
+
+
+def proxy_has_ibeam(proxy: int, ibeam_descriptor: str) -> bool:
+    handle = int(user32.GetClassLongPtrW(proxy, -12) or 0)
+    descriptor, transparent = cursor_descriptor(handle)
+    return not transparent and descriptor == ibeam_descriptor
+
+
 def send_window_cursor_message(hwnd: int) -> None:
     result = ctypes.c_size_t()
     user32.SendMessageTimeoutW(
@@ -395,6 +430,9 @@ def main() -> int:
         else:
             terminal, terminal_class, terminal_pid, terminal_rect = (
                 choose_terminal(args.target))
+        proxy = find_proxy(args.lens_pid) if args.lens_pid else 0
+        if not proxy:
+            raise RuntimeError("recording proxy window was not found")
 
         user32.SetCursorPos(10, 10)
         time.sleep(0.3)
@@ -477,11 +515,13 @@ def main() -> int:
         user32.SetCursorPos(target_x, target_y)
         time.sleep(0.8)
         inside_handle, inside_flags = current_cursor()
-        inside_descriptor, inside_transparent = cursor_descriptor(inside_handle)
-        if (inside_flags & 1 and not inside_transparent and
-                inside_descriptor == arrow_descriptor):
+        inside_target = user32.WindowFromPoint(
+            wt.POINT(target_x, target_y))
+        if (not class_name(inside_target).startswith(
+                "livezoom_edge_proxy_") or
+                not proxy_has_ibeam(proxy, ibeam_descriptor)):
             raise AssertionError(
-                "default arrow remained visible inside the lens")
+                "recording proxy did not retain the IBeam virtual cursor")
         exit_at = time.perf_counter()
         user32.SetCursorPos(exit_x, exit_y)
         time.sleep(1.0)
@@ -520,7 +560,7 @@ def main() -> int:
         hidden_samples = [
             sample for sample in samples
             if prehide_at <= sample[0] <= exit_at and
-            (not sample[2] & 1 or sample[4])
+            sample[5].startswith("livezoom_edge_proxy_")
         ]
         if not hidden_samples:
             raise AssertionError("cursor was never hidden after lens entry")

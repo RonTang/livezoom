@@ -43,6 +43,29 @@ def wait_until(predicate, timeout: float) -> tuple[bool, float]:
     return False, time.perf_counter() - started
 
 
+def find_proxy(pid: int) -> int:
+    rows = []
+    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def collect(hwnd, _):
+        owner = wt.DWORD()
+        probe.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        name = probe.class_name(hwnd)
+        if owner.value == pid and name.startswith("livezoom_edge_proxy_"):
+            rows.append(int(hwnd))
+        return True
+
+    callback = callback_type(collect)
+    probe.user32.EnumWindows(callback, 0)
+    return rows[-1] if rows else 0
+
+
+def proxy_has_ibeam(proxy: int, ibeam_descriptor: str) -> bool:
+    handle = int(probe.user32.GetClassLongPtrW(proxy, -12) or 0)
+    descriptor, transparent = probe.cursor_descriptor(handle)
+    return not transparent and descriptor == ibeam_descriptor
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--lens-pid", type=int)
@@ -89,7 +112,11 @@ def main() -> int:
         if abs(right_exit - target_x) <= lens_radius + 20:
             raise RuntimeError("right exit point is not outside the lens")
 
-        sampler = probe.CursorSampler()
+        proxy = find_proxy(args.lens_pid) if args.lens_pid else 0
+        if not proxy:
+            raise RuntimeError("recording proxy window was not found")
+        proxy_class = probe.class_name(proxy)
+        sampler = probe.CursorSampler(proxy)
         sampler.start()
         rng = random.Random(0xC0FFEE)
         hide_latencies = []
@@ -123,7 +150,9 @@ def main() -> int:
 
             hidden, hide_latency = wait_until(
                 lambda: (
-                    (state := cursor_state())[1] & 1 == 0 or state[2]
+                    (state := cursor_state())[4].startswith(
+                        "livezoom_edge_proxy_") and
+                    proxy_has_ibeam(proxy, ibeam_descriptor)
                 ),
                 0.150,
             )
@@ -137,10 +166,12 @@ def main() -> int:
 
             time.sleep(0.035)
             state = cursor_state()
-            if state[1] & 1 and not state[2]:
+            if (not state[4].startswith("livezoom_edge_proxy_") or
+                    not proxy_has_ibeam(proxy, ibeam_descriptor)):
                 raise AssertionError(
-                    f"cycle {cycle}: cursor reappeared inside the lens "
-                    f"handle=0x{state[0]:X} flags={state[1]} target={state[4]}")
+                    f"cycle {cycle}: system cursor was not hidden behind proxy "
+                    f"handle=0x{state[0]:X} flags={state[1]} target={state[4]} "
+                    f"proxy={proxy_class}")
 
             exit_started = time.perf_counter()
             probe.user32.SetCursorPos(start_x, target_y)
@@ -185,6 +216,30 @@ def main() -> int:
                         )
                         for item in cycle_samples[:12]
                     ]))
+            inside_samples = [
+                sample for sample in cycle_samples
+                if hidden_at <= sample[0] < exit_started
+            ]
+            lost_virtual = [
+                sample for sample in inside_samples
+                if sample[6] != ibeam_descriptor
+            ]
+            if lost_virtual:
+                sample = lost_virtual[0]
+                raise AssertionError(
+                    f"cycle {cycle}: proxy virtual IBeam disappeared "
+                    f"t={sample[0] - cycle_start:.3f}s "
+                    f"proxy_cursor={sample[6][:12] or 'blank'}")
+            system_cursor_visible = [
+                sample for sample in inside_samples
+                if (sample[2] & 1 and
+                    not sample[5].startswith("livezoom_edge_proxy_"))
+            ]
+            if system_cursor_visible:
+                sample = system_cursor_visible[0]
+                raise AssertionError(
+                    f"cycle {cycle}: system real cursor became visible "
+                    f"t={sample[0] - cycle_start:.3f}s target={sample[5]}")
             time.sleep(0.02)
             if cycle % 10 == 0 or cycle == args.cycles:
                 print(

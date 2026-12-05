@@ -70,11 +70,13 @@ class CursorProtocolTests(unittest.TestCase):
         source = inspect.getsource(livezoom._RecordingEdgeProxy.arm_zone)
         self.assertIn("show=True, hit=False", source)
 
-    def test_parked_proxy_stays_visible_and_transparent_inside(self):
+    def test_parked_proxy_keeps_real_cursor_source_inside(self):
         source = inspect.getsource(
             livezoom._RecordingEdgeProxy._park_persistent_proxy)
         self.assertIn("style & ~WS_EX_TRANSPARENT", source)
         self.assertIn("self.hidden_cursor_handle = handle", source)
+        self.assertIn("handle = self.factory.copy(source)", source)
+        self.assertNotIn("transparent_copy()", source.split("else:", 1)[0])
         self.assertIn("user32.ShowWindow(self.proxy, 5)", source)
         self.assertNotIn("user32.ShowWindow(self.proxy, 0)", source.split(
             "def _park_persistent_proxy", 1)[0])
@@ -84,7 +86,7 @@ class CursorProtocolTests(unittest.TestCase):
         self.assertLess(source.index("self.mag_hide(True)"),
                         source.index("_activate_prepared_proxy"))
         self.assertLess(source.index("self.system_guard.hide()"),
-                        source.index("self._park_persistent_proxy(True)"))
+                        source.index("self._park_persistent_proxy(True,"))
 
     def test_enter_hides_roles_before_proxy_activation(self):
         source = inspect.getsource(livezoom._RecordingEdgeProxy.enter_zone)
