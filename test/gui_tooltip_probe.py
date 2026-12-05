@@ -36,7 +36,6 @@ user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
 
 HWND_TOPMOST = wt.HWND(-1)
-HWND_NOTOPMOST = wt.HWND(-2)
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 
@@ -113,7 +112,6 @@ def main() -> int:
     log_path = pathlib.Path(args.log).resolve()
     offset = log_path.stat().st_size if log_path.exists() else 0
     lens = None
-    terminal = None
     try:
         terminal, terminal_class, terminal_pid, terminal_rect = choose_terminal(args.target)
         target_x = terminal_rect.right - 24
@@ -122,9 +120,6 @@ def main() -> int:
 
         user32.BringWindowToTop(terminal)
         user32.SetForegroundWindow(terminal)
-        user32.SetWindowPos(
-            terminal, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOSIZE | SWP_NOACTIVATE)
         time.sleep(0.4)
 
         # Center the 600x600 lens host on the caption close button.
@@ -156,10 +151,6 @@ def main() -> int:
                     print(line.rstrip())
     finally:
         user32.SetCursorPos(10, 10)
-        if terminal is not None:
-            user32.SetWindowPos(
-                terminal, HWND_NOTOPMOST, 0, 0, 0, 0,
-                SWP_NOSIZE | SWP_NOACTIVATE)
         user32.SystemParametersInfoW(0x0057, 0, None, 0)
         if lens is not None and not args.keep_lens:
             gui_thread = user32.GetWindowThreadProcessId(lens, None)
