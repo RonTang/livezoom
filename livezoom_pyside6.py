@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.15"
+__version__ = "0.37.16"
 
 import base64
 import ctypes
@@ -3208,6 +3208,7 @@ class TooltipHitThroughGuard:
         self.is_visible = is_visible
         self.get_host = get_host
         self.modified = set()
+        self.added_layered = set()
         self.suppressed = set()
         self.blanked = set()
         self.tracked = set()
@@ -3242,17 +3243,26 @@ class TooltipHitThroughGuard:
         ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
         if ex_style & WS_EX_TRANSPARENT:
             return True
-        if not ex_style & WS_EX_LAYERED:
-            return False
+        add_layered = not bool(ex_style & WS_EX_LAYERED)
+        target_style = ex_style | WS_EX_TRANSPARENT
+        if add_layered:
+            target_style |= WS_EX_LAYERED
         self.modified.add(hwnd)
         try:
-            _write_window_long(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TRANSPARENT)
+            _write_window_long(hwnd, GWL_EXSTYLE, target_style)
             user32.SetWindowPos(
                 hwnd, None, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
                 SWP_FRAMECHANGED)
+            if add_layered:
+                self.added_layered.add(hwnd)
+                # 新增 LAYERED 后必须显式给回不透明 alpha，否则部分系统
+                # tooltip 会因缺少分层属性而完全不绘制。
+                user32.SetLayeredWindowAttributes(
+                    hwnd, 0, 255, 0x00000002)
         except _NATIVE_ERRORS as exc:
             self.modified.discard(hwnd)
+            self.added_layered.discard(hwnd)
             _log_cursor(f"tooltip 穿透失败 hwnd=0x{int(hwnd or 0):X}: {exc}")
             return False
         actual = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
@@ -3326,14 +3336,23 @@ class TooltipHitThroughGuard:
         ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
         if ex_style & WS_EX_TRANSPARENT:
             try:
-                _write_window_long(hwnd, GWL_EXSTYLE, ex_style & ~WS_EX_TRANSPARENT)
+                restored = ex_style & ~WS_EX_TRANSPARENT
+                if hwnd in self.added_layered:
+                    restored &= ~WS_EX_LAYERED
+                _write_window_long(hwnd, GWL_EXSTYLE, restored)
+                user32.SetWindowPos(
+                    hwnd, None, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                    SWP_FRAMECHANGED)
             except _NATIVE_ERRORS as exc:
                 _log_cursor(f"tooltip 样式恢复失败 hwnd=0x{int(hwnd or 0):X}: {exc}")
+        self.added_layered.discard(hwnd)
         self.modified.discard(hwnd)
 
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         if event == 0x8001:
             self.modified.discard(hwnd)
+            self.added_layered.discard(hwnd)
             self.suppressed.discard(hwnd)
             self.blanked.discard(hwnd)
             self.tracked.discard(hwnd)
@@ -3401,6 +3420,7 @@ class TooltipHitThroughGuard:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
         self.suppressed.clear()
+        self.added_layered.clear()
         self.blanked.clear()
         self.tracked.clear()
         self.alpha_blanked.clear()
