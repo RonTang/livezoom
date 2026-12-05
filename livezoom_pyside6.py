@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.25"
+__version__ = "0.37.26"
 
 import base64
 import ctypes
@@ -2371,6 +2371,18 @@ class _RecordingEdgeProxy:
             f"global=0x{int(info.hCursor or 0):X} match={matched}")
         return matched
 
+    def _reassert_target_cursor_hidden(self, tag):
+        """Make the target window re-read the transparent system cursor role."""
+        if self._mouse_button_down():
+            user32.SetCursor(None)
+            return
+        _recording_nudge(1)
+        _recording_pump_messages(0.001)
+        _recording_nudge(-1)
+        _recording_pump_messages(0.001)
+        user32.SetCursor(None)
+        self._log_cursor_state(tag + "-post-park-null")
+
     def _notify_frame(self, handle, tag, hold, nudge_dx=1, sync_after_nudge=False,
                       wait_cursor_event=False, retry_handle=None, issue_nudge=True,
                       confirm_hold=0.008, accept_equivalent=False):
@@ -2707,6 +2719,7 @@ class _RecordingEdgeProxy:
                 _log_cursor(f"入圈超过锁定时长，解锁后执行 proxy 驻留 tag={tag}")
                 self._release_entry_brake("进入流程收尾")
             self._park_persistent_proxy(True)
+            self._reassert_target_cursor_hidden(tag)
             self._log_cursor_state(tag + "-after-park")
             self.inside = True
             self._log_cursor_state(tag + "-done")
