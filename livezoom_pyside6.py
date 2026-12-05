@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.12"
+__version__ = "0.37.13"
 
 import base64
 import ctypes
@@ -3207,6 +3207,7 @@ class TooltipHitThroughGuard:
         self.get_host = get_host
         self.modified = set()
         self.suppressed = set()
+        self.blanked = set()
         self.hook = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
@@ -3253,6 +3254,7 @@ class TooltipHitThroughGuard:
         return bool(actual & WS_EX_TRANSPARENT)
 
     def _suppress_while_over_lens(self, hwnd):
+        self._blank_region(hwnd)
         first = hwnd not in self.suppressed
         self.suppressed.add(hwnd)
         ok = bool(user32.ShowWindowAsync(hwnd, 0))
@@ -3260,6 +3262,31 @@ class TooltipHitThroughGuard:
             _log_cursor(
                 f"tooltip 镜内抑制 hwnd=0x{int(hwnd or 0):X} ok={ok}")
         return ok
+
+    def _blank_region(self, hwnd):
+        if hwnd in self.blanked:
+            return True
+        region = gdi32.CreateRectRgn(0, 0, 0, 0)
+        if not region:
+            _log_cursor(f"tooltip 空区域创建失败 hwnd=0x{int(hwnd or 0):X}")
+            return False
+        if not user32.SetWindowRgn(hwnd, region, True):
+            gdi32.DeleteObject(region)
+            _log_cursor(f"tooltip 空区域设置失败 hwnd=0x{int(hwnd or 0):X}")
+            return False
+        self.blanked.add(hwnd)
+        _log_cursor(f"tooltip 预置空区域 hwnd=0x{int(hwnd or 0):X}")
+        return True
+
+    def _restore_region(self, hwnd):
+        if hwnd not in self.blanked:
+            return True
+        if not user32.SetWindowRgn(hwnd, None, True):
+            _log_cursor(f"tooltip 区域恢复失败 hwnd=0x{int(hwnd or 0):X}")
+            return False
+        self.blanked.discard(hwnd)
+        _log_cursor(f"tooltip 区域已恢复 hwnd=0x{int(hwnd or 0):X}")
+        return True
 
     def _restore_one(self, hwnd):
         if hwnd not in self.modified:
@@ -3276,12 +3303,14 @@ class TooltipHitThroughGuard:
         if event == 0x8001:
             self.modified.discard(hwnd)
             self.suppressed.discard(hwnd)
+            self.blanked.discard(hwnd)
             return
         if not _is_tooltip_window(hwnd):
             return
         if event == 0x8000:
-            # 在首次显示前完成样式修改。若等 SHOW 后再切换，Windows 会重新
-            # 计算 hover 命中，导致 tooltip 自己触发 SHOW/HIDE 闪烁循环。
+            # 在首次显示前同时设置空区域和穿透。SHOW 回调到达时窗口已经
+            # 可见，若此时才隐藏，用户必然能看到一帧闪烁。
+            self._blank_region(hwnd)
             self._make_hit_through(hwnd)
             return
         if event == 0x8002:
@@ -3291,14 +3320,16 @@ class TooltipHitThroughGuard:
                 f"tooltip SHOW hwnd=0x{int(hwnd or 0):X} "
                 f"over_lens={over_lens} ex=0x{ex_style:08X}")
             if over_lens:
-                # SHOW 后才改穿透仍可能留下重绘窗口。镜内直接保持隐藏，
-                # 不给宿主重复 SHOW/HIDE 的机会，也不再反复抬高镜头。
                 self._suppress_while_over_lens(hwnd)
                 return
+            was_suppressed = hwnd in self.suppressed
             self.suppressed.discard(hwnd)
+            self._restore_region(hwnd)
             self._raise_lens()
             # 兼容安装 hook 前就已创建的 tooltip；保留穿透样式直到窗口销毁。
             self._make_hit_through(hwnd)
+            if was_suppressed:
+                user32.ShowWindowAsync(hwnd, 4)
         elif event == 0x8003:
             _log_cursor(f"tooltip HIDE hwnd=0x{int(hwnd or 0):X}")
 
@@ -3307,15 +3338,29 @@ class TooltipHitThroughGuard:
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
         if not self.hook:
             print("[tooltip] WinEventHook 安装失败，保留其余功能", flush=True)
+            return False
+        callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def blank_existing(hwnd, _):
+            if _is_tooltip_window(hwnd):
+                self._blank_region(hwnd)
+                self._make_hit_through(hwnd)
+            return True
+
+        callback = callback_type(blank_existing)
+        user32.EnumWindows(callback, 0)
         return bool(self.hook)
 
     def close(self):
+        for hwnd in list(self.blanked):
+            self._restore_region(hwnd)
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
         self.suppressed.clear()
+        self.blanked.clear()
 
 
 # ------------------------- WGC 共用的 D3D11 类型 -------------------------
