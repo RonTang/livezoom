@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.13"
+__version__ = "0.37.14"
 
 import base64
 import ctypes
@@ -93,6 +93,8 @@ user32.PaintDesktop.argtypes = [wt.HDC]
 user32.PaintDesktop.restype = wt.BOOL
 user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.IsWindowVisible.restype = wt.BOOL
+user32.IsWindow.argtypes = [wt.HWND]
+user32.IsWindow.restype = wt.BOOL
 user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
@@ -3208,7 +3210,11 @@ class TooltipHitThroughGuard:
         self.modified = set()
         self.suppressed = set()
         self.blanked = set()
+        self.tracked = set()
+        self.alpha_blanked = set()
         self.hook = None
+        self.stop_event = threading.Event()
+        self.poll_thread = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
             wt.DWORD, wt.DWORD)(self._on_event)
@@ -3230,6 +3236,7 @@ class TooltipHitThroughGuard:
             CFG.get("rect_height"))
 
     def _make_hit_through(self, hwnd):
+        self.tracked.add(hwnd)
         if hwnd in self.modified:
             return True
         ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
@@ -3254,17 +3261,20 @@ class TooltipHitThroughGuard:
         return bool(actual & WS_EX_TRANSPARENT)
 
     def _suppress_while_over_lens(self, hwnd):
-        self._blank_region(hwnd)
+        self._blank_region(hwnd, force=True)
+        self._set_alpha(hwnd, 0)
         first = hwnd not in self.suppressed
         self.suppressed.add(hwnd)
-        ok = bool(user32.ShowWindowAsync(hwnd, 0))
+        ok = bool(user32.ShowWindowAsync(hwnd, 0)) if first else True
         if first:
             _log_cursor(
                 f"tooltip 镜内抑制 hwnd=0x{int(hwnd or 0):X} ok={ok}")
         return ok
 
-    def _blank_region(self, hwnd):
-        if hwnd in self.blanked:
+    def _blank_region(self, hwnd, force=False):
+        self.tracked.add(hwnd)
+        was_blank = hwnd in self.blanked
+        if was_blank and not force:
             return True
         region = gdi32.CreateRectRgn(0, 0, 0, 0)
         if not region:
@@ -3275,7 +3285,29 @@ class TooltipHitThroughGuard:
             _log_cursor(f"tooltip 空区域设置失败 hwnd=0x{int(hwnd or 0):X}")
             return False
         self.blanked.add(hwnd)
-        _log_cursor(f"tooltip 预置空区域 hwnd=0x{int(hwnd or 0):X}")
+        if not was_blank:
+            _log_cursor(f"tooltip 预置空区域 hwnd=0x{int(hwnd or 0):X}")
+        return True
+
+    def _set_alpha(self, hwnd, alpha):
+        ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+        if not ex_style & WS_EX_LAYERED:
+            return False
+        if not user32.SetLayeredWindowAttributes(hwnd, 0, alpha, 0x00000002):
+            return False
+        if alpha == 0:
+            self.alpha_blanked.add(hwnd)
+        else:
+            self.alpha_blanked.discard(hwnd)
+        return True
+
+    def _restore_alpha(self, hwnd):
+        if hwnd not in self.alpha_blanked:
+            return True
+        if not self._set_alpha(hwnd, 255):
+            _log_cursor(f"tooltip alpha 恢复失败 hwnd=0x{int(hwnd or 0):X}")
+            return False
+        _log_cursor(f"tooltip alpha 已恢复 hwnd=0x{int(hwnd or 0):X}")
         return True
 
     def _restore_region(self, hwnd):
@@ -3304,6 +3336,8 @@ class TooltipHitThroughGuard:
             self.modified.discard(hwnd)
             self.suppressed.discard(hwnd)
             self.blanked.discard(hwnd)
+            self.tracked.discard(hwnd)
+            self.alpha_blanked.discard(hwnd)
             return
         if not _is_tooltip_window(hwnd):
             return
@@ -3311,6 +3345,7 @@ class TooltipHitThroughGuard:
             # 在首次显示前同时设置空区域和穿透。SHOW 回调到达时窗口已经
             # 可见，若此时才隐藏，用户必然能看到一帧闪烁。
             self._blank_region(hwnd)
+            self._set_alpha(hwnd, 0)
             self._make_hit_through(hwnd)
             return
         if event == 0x8002:
@@ -3324,6 +3359,7 @@ class TooltipHitThroughGuard:
                 return
             was_suppressed = hwnd in self.suppressed
             self.suppressed.discard(hwnd)
+            self._restore_alpha(hwnd)
             self._restore_region(hwnd)
             self._raise_lens()
             # 兼容安装 hook 前就已创建的 tooltip；保留穿透样式直到窗口销毁。
@@ -3332,6 +3368,32 @@ class TooltipHitThroughGuard:
                 user32.ShowWindowAsync(hwnd, 4)
         elif event == 0x8003:
             _log_cursor(f"tooltip HIDE hwnd=0x{int(hwnd or 0):X}")
+
+    def _poll_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                over_lens = self._cursor_over_lens()
+                for hwnd in tuple(self.tracked):
+                    if not user32.IsWindow(hwnd):
+                        self.modified.discard(hwnd)
+                        self.suppressed.discard(hwnd)
+                        self.blanked.discard(hwnd)
+                        self.tracked.discard(hwnd)
+                        self.alpha_blanked.discard(hwnd)
+                        continue
+                    if not user32.IsWindowVisible(hwnd):
+                        continue
+                    if over_lens:
+                        self._suppress_while_over_lens(hwnd)
+                    elif hwnd in self.suppressed or hwnd in self.blanked:
+                        self.suppressed.discard(hwnd)
+                        self._restore_alpha(hwnd)
+                        self._restore_region(hwnd)
+                        _log_cursor(
+                            f"tooltip 离开镜头恢复 hwnd=0x{int(hwnd or 0):X}")
+            except Exception as exc:
+                _log_cursor(f"tooltip 轮询异常：{type(exc).__name__}: {exc}")
+            self.stop_event.wait(0.003)
 
     def install(self):
         self.hook = user32.SetWinEventHook(
@@ -3344,14 +3406,23 @@ class TooltipHitThroughGuard:
         def blank_existing(hwnd, _):
             if _is_tooltip_window(hwnd):
                 self._blank_region(hwnd)
+                self._set_alpha(hwnd, 0)
                 self._make_hit_through(hwnd)
             return True
 
         callback = callback_type(blank_existing)
         user32.EnumWindows(callback, 0)
+        self.poll_thread = threading.Thread(
+            target=self._poll_loop, name="tooltip-visibility", daemon=True)
+        self.poll_thread.start()
         return bool(self.hook)
 
     def close(self):
+        self.stop_event.set()
+        if self.poll_thread is not None:
+            self.poll_thread.join(timeout=2.0)
+        for hwnd in list(self.alpha_blanked):
+            self._restore_alpha(hwnd)
         for hwnd in list(self.blanked):
             self._restore_region(hwnd)
         for hwnd in list(self.modified):
@@ -3361,6 +3432,8 @@ class TooltipHitThroughGuard:
             self.hook = None
         self.suppressed.clear()
         self.blanked.clear()
+        self.tracked.clear()
+        self.alpha_blanked.clear()
 
 
 # ------------------------- WGC 共用的 D3D11 类型 -------------------------
