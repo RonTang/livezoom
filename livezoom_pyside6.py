@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.22"
+__version__ = "0.37.23"
 
 import base64
 import ctypes
@@ -2150,10 +2150,11 @@ class _RecordingEdgeProxy:
             f"class_cursor=0x{int(proxy_cursor or 0):X} "
             f"inside={self.inside} armed={self.armed}")
 
-    def mag_hide(self, hide):
+    def mag_hide(self, hide, force=False):
         # MagShowSystemCursor 由 AsyncWindowFilter 执行。进入前等待隐藏确认，
         # 避免 proxy 与角色切换发生在系统指针仍可见的窗口内。
-        if self.mag_hidden != hide:
+        confirmed = True
+        if force or self.mag_hidden != hide:
             self.mag_hidden = hide
             if (self.cursor_hide_request is not None and
                     self.cursor_event is not None):
@@ -2162,9 +2163,11 @@ class _RecordingEdgeProxy:
                 self.cursor_hide_request[0] = hide
                 self.cursor_event.set()
                 if hide and self.cursor_hide_event is not None:
-                    if not self.cursor_hide_event.wait(0.020):
+                    confirmed = self.cursor_hide_event.wait(0.040)
+                    if not confirmed:
                         _log_cursor("Magnification 隐藏确认超时")
             _log_cursor(f"Magnification 主程序请求状态={'隐藏' if hide else '显示'}")
+        return confirmed
 
     @staticmethod
     def _mouse_button_down():
@@ -2628,7 +2631,8 @@ class _RecordingEdgeProxy:
         # proxy 激活和系统角色透明化全部完成，否则录屏器会多采到几帧真实指针。
         user32.SetCursor(None)
         self._log_cursor_state(tag + "-native-null")
-        self.mag_hide(True)
+        # 每次进入都强制重新提交，不能因为上一笔事务缓存为 True 就跳过。
+        self.mag_hide(True, force=True)
         try:
             fast_path = bool(self.armed and self.proxy is not None and self.prepared_frames)
             if fast_path:
@@ -2668,6 +2672,9 @@ class _RecordingEdgeProxy:
             # 反过来会在角色切换的数毫秒内暴露 DefWindowProc 的默认箭头。
             self.system_guard.hide()
             self._log_cursor_state(tag + "-roles-hidden")
+            # 系统角色与 Magnification 都完成后再次提交无指针，覆盖目标窗口
+            # 在边界锁释放前后迟到的 WM_SETCURSOR。
+            user32.SetCursor(None)
             burst_started = time.perf_counter()
             if not (user32.GetAsyncKeyState(0x01) & 0x8000):
                 for burst_index, (handle, delta) in enumerate(
