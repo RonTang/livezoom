@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.14"
+__version__ = "0.37.15"
 
 import base64
 import ctypes
@@ -3342,30 +3342,12 @@ class TooltipHitThroughGuard:
         if not _is_tooltip_window(hwnd):
             return
         if event == 0x8000:
-            # 在首次显示前同时设置空区域和穿透。SHOW 回调到达时窗口已经
-            # 可见，若此时才隐藏，用户必然能看到一帧闪烁。
-            self._blank_region(hwnd)
-            self._set_alpha(hwnd, 0)
+            # 只在首次显示前设置一次穿透，不改可见性、区域、alpha 或 Z 序。
             self._make_hit_through(hwnd)
             return
         if event == 0x8002:
-            over_lens = self._cursor_over_lens()
-            ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
-            _log_cursor(
-                f"tooltip SHOW hwnd=0x{int(hwnd or 0):X} "
-                f"over_lens={over_lens} ex=0x{ex_style:08X}")
-            if over_lens:
-                self._suppress_while_over_lens(hwnd)
-                return
-            was_suppressed = hwnd in self.suppressed
-            self.suppressed.discard(hwnd)
-            self._restore_alpha(hwnd)
-            self._restore_region(hwnd)
-            self._raise_lens()
-            # 兼容安装 hook 前就已创建的 tooltip；保留穿透样式直到窗口销毁。
+            # 让系统按自己的约 1 秒超时正常关闭；这里不隐藏、不重显。
             self._make_hit_through(hwnd)
-            if was_suppressed:
-                user32.ShowWindowAsync(hwnd, 4)
         elif event == 0x8003:
             _log_cursor(f"tooltip HIDE hwnd=0x{int(hwnd or 0):X}")
 
@@ -3405,26 +3387,14 @@ class TooltipHitThroughGuard:
 
         def blank_existing(hwnd, _):
             if _is_tooltip_window(hwnd):
-                self._blank_region(hwnd)
-                self._set_alpha(hwnd, 0)
                 self._make_hit_through(hwnd)
             return True
 
         callback = callback_type(blank_existing)
         user32.EnumWindows(callback, 0)
-        self.poll_thread = threading.Thread(
-            target=self._poll_loop, name="tooltip-visibility", daemon=True)
-        self.poll_thread.start()
         return bool(self.hook)
 
     def close(self):
-        self.stop_event.set()
-        if self.poll_thread is not None:
-            self.poll_thread.join(timeout=2.0)
-        for hwnd in list(self.alpha_blanked):
-            self._restore_alpha(hwnd)
-        for hwnd in list(self.blanked):
-            self._restore_region(hwnd)
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
         if self.hook:
