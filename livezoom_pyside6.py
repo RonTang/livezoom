@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.16"
+__version__ = "0.37.17"
 
 import base64
 import ctypes
@@ -3361,12 +3361,15 @@ class TooltipHitThroughGuard:
         if not _is_tooltip_window(hwnd):
             return
         if event == 0x8000:
-            # 只在首次显示前设置一次穿透，不改可见性、区域、alpha 或 Z 序。
-            self._make_hit_through(hwnd)
+            _log_cursor(
+                f"tooltip CREATE hwnd=0x{int(hwnd or 0):X} "
+                f"ex=0x{user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF:08X}")
             return
         if event == 0x8002:
-            # 让系统按自己的约 1 秒超时正常关闭；这里不隐藏、不重显。
-            self._make_hit_through(hwnd)
+            _log_cursor(
+                f"tooltip SHOW hwnd=0x{int(hwnd or 0):X} "
+                f"visible={bool(user32.IsWindowVisible(hwnd))} "
+                f"ex=0x{user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF:08X}")
         elif event == 0x8003:
             _log_cursor(f"tooltip HIDE hwnd=0x{int(hwnd or 0):X}")
 
@@ -3402,20 +3405,9 @@ class TooltipHitThroughGuard:
         if not self.hook:
             print("[tooltip] WinEventHook 安装失败，保留其余功能", flush=True)
             return False
-        callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-
-        def blank_existing(hwnd, _):
-            if _is_tooltip_window(hwnd):
-                self._make_hit_through(hwnd)
-            return True
-
-        callback = callback_type(blank_existing)
-        user32.EnumWindows(callback, 0)
         return bool(self.hook)
 
     def close(self):
-        for hwnd in list(self.modified):
-            self._restore_one(hwnd)
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
