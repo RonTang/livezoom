@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.21"
+__version__ = "0.37.22"
 
 import base64
 import ctypes
@@ -3295,6 +3295,26 @@ class TooltipHitThroughGuard:
             f"new=({left},{rect.top})")
         return moved
 
+    def _move_cursor_off_tooltip(self, hwnd):
+        point = wt.POINT()
+        rect = wt.RECT()
+        if not (user32.GetCursorPos(ctypes.byref(point)) and
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))):
+            return False
+        if not (rect.left <= point.x < rect.right and
+                rect.top <= point.y < rect.bottom):
+            return False
+        screen_left = user32.GetSystemMetrics(76)
+        new_x = point.x - 2 if point.x - 2 >= screen_left else point.x + 2
+        moved = bool(user32.SetCursorPos(new_x, point.y))
+        target_point = wt.POINT(new_x, point.y)
+        target = user32.WindowFromPoint(target_point)
+        _log_cursor(
+            f"tooltip 光标避让 hwnd=0x{int(hwnd or 0):X} ok={moved} "
+            f"old=({point.x},{point.y}) new=({new_x},{point.y}) "
+            f"target=[{_window_diag(target)}]")
+        return moved
+
     def _make_hit_through(self, hwnd):
         self.tracked.add(hwnd)
         if hwnd in self.modified:
@@ -3413,7 +3433,7 @@ class TooltipHitThroughGuard:
             return
         if event == 0x8002:
             self.tooltip_shown[hwnd] = time.perf_counter()
-            self._make_hit_through(hwnd)
+            self._move_cursor_off_tooltip(hwnd)
             point = wt.POINT()
             user32.GetCursorPos(ctypes.byref(point))
             target = user32.WindowFromPoint(point)
