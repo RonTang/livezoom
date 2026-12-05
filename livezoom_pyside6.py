@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.18"
+__version__ = "0.37.19"
 
 import base64
 import ctypes
@@ -827,6 +827,34 @@ def _is_tooltip_window(hwnd):
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
     return class_name.value in ("tooltips_class32", "MicrosoftWindowsTooltip")
+
+
+def _window_diag(hwnd):
+    if not hwnd or not user32.IsWindow(hwnd):
+        return f"hwnd=0x{int(hwnd or 0):X} invalid"
+    class_name = (wt.WCHAR * 256)()
+    title = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    user32.GetWindowTextW(hwnd, title, len(title))
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    process = ""
+    handle = kernel32.OpenProcess(0x1000, False, pid.value)
+    if handle:
+        image = (wt.WCHAR * 260)()
+        size = wt.DWORD(260)
+        if kernel32.QueryFullProcessImageNameW(
+                handle, 0, image, ctypes.byref(size)):
+            process = image.value.rsplit("\\", 1)[-1].lower()
+        kernel32.CloseHandle(handle)
+    rect = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+    return (
+        f"hwnd=0x{int(hwnd or 0):X} class={class_name.value!r} "
+        f"title={title.value!r} process={process!r} pid={pid.value} "
+        f"rect=({rect.left},{rect.top},{rect.right},{rect.bottom}) "
+        f"visible={bool(user32.IsWindowVisible(hwnd))} ex=0x{ex_style:08X}")
 
 
 def _tooltip_overlaps_window(hwnd):
@@ -3216,6 +3244,7 @@ class TooltipHitThroughGuard:
         self.blanked = set()
         self.tracked = set()
         self.alpha_blanked = set()
+        self.tooltip_shown = {}
         self.hook = None
         self.stop_event = threading.Event()
         self.poll_thread = None
@@ -3360,21 +3389,44 @@ class TooltipHitThroughGuard:
             self.blanked.discard(hwnd)
             self.tracked.discard(hwnd)
             self.alpha_blanked.discard(hwnd)
+            self.tooltip_shown.pop(hwnd, None)
             return
         if not _is_tooltip_window(hwnd):
             return
         if event == 0x8000:
+            point = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(point))
+            target = user32.WindowFromPoint(point)
+            owner = user32.GetWindow(hwnd, 4)  # GW_OWNER
+            previous = user32.GetWindow(hwnd, 3)  # GW_HWNDPREV
             _log_cursor(
-                f"tooltip CREATE hwnd=0x{int(hwnd or 0):X} "
-                f"ex=0x{user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF:08X}")
+                f"tooltip CREATE {_window_diag(hwnd)} "
+                f"owner=[{_window_diag(owner)}] "
+                f"prev=[{_window_diag(previous)}] "
+                f"cursor=({point.x},{point.y}) target=[{_window_diag(target)}]")
             return
         if event == 0x8002:
+            self.tooltip_shown[hwnd] = time.perf_counter()
+            point = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(point))
+            target = user32.WindowFromPoint(point)
+            owner = user32.GetWindow(hwnd, 4)  # GW_OWNER
+            previous = user32.GetWindow(hwnd, 3)  # GW_HWNDPREV
             _log_cursor(
-                f"tooltip SHOW hwnd=0x{int(hwnd or 0):X} "
-                f"visible={bool(user32.IsWindowVisible(hwnd))} "
-                f"ex=0x{user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF:08X}")
+                f"tooltip SHOW {_window_diag(hwnd)} "
+                f"owner=[{_window_diag(owner)}] "
+                f"prev=[{_window_diag(previous)}] "
+                f"cursor=({point.x},{point.y}) target=[{_window_diag(target)}]")
         elif event == 0x8003:
-            _log_cursor(f"tooltip HIDE hwnd=0x{int(hwnd or 0):X}")
+            shown = self.tooltip_shown.pop(hwnd, None)
+            duration = (time.perf_counter() - shown) if shown is not None else -1.0
+            point = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(point))
+            target = user32.WindowFromPoint(point)
+            _log_cursor(
+                f"tooltip HIDE {_window_diag(hwnd)} "
+                f"duration_ms={duration * 1000:.1f} "
+                f"cursor=({point.x},{point.y}) target=[{_window_diag(target)}]")
 
     def _poll_loop(self):
         while not self.stop_event.is_set():
