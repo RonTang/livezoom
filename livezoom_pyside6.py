@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.24"
+__version__ = "0.37.25"
 
 import base64
 import ctypes
@@ -2524,7 +2524,7 @@ class _RecordingEdgeProxy:
             handle = self.factory.transparent_copy()
             self.prepared_frames = None
             self.armed = False
-            state = "区内隐藏驻留"
+            state = "区内透明 J 穿透驻留"
         else:
             if source is None:
                 info = _recording_cursor_info("persistent-park")
@@ -2543,7 +2543,7 @@ class _RecordingEdgeProxy:
             handle = prepared_handle or self.factory.copy(source)
             self.prepared_frames = [handle, self.factory.transparent_copy()]
             self.armed = True
-            state = "区外隐藏预准备"
+            state = "区外真实副本穿透预准备"
         user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, handle)
         style = user32.GetWindowLongPtrW(self.proxy, GWL_EXSTYLE)
         _write_window_long(self.proxy, GWL_EXSTYLE, style | WS_EX_TRANSPARENT)
@@ -2553,9 +2553,7 @@ class _RecordingEdgeProxy:
                                 point.x - RECORDING_PROXY_SIZE // 2,
                                 point.y - RECORDING_PROXY_SIZE // 2,
                                 RECORDING_PROXY_SIZE, RECORDING_PROXY_SIZE, SWP_NOACTIVATE)
-        # 稳定状态不能留下覆盖鼠标的置顶 proxy。即使 WS_EX_TRANSPARENT，
-        # 部分 tooltip / hover 控件仍会收到 enter/leave 并反复 SHOW/HIDE。
-        user32.ShowWindow(self.proxy, 0)
+        user32.ShowWindow(self.proxy, 5)
         self.refresh_cursor_override()
         _log_cursor(f"全程预准备驻留：{state}，proxy=0x{self.proxy:X}")
 
@@ -2572,7 +2570,7 @@ class _RecordingEdgeProxy:
             self._show_proxy(frames[0], tag, show=False, hit=False, watch_entry=True)
             self.prepared_frames = frames
             self.armed = True
-            _log_cursor(f"全程预准备完成：proxy 隐藏预准备，hwnd=0x{self.proxy:X}")
+            _log_cursor(f"全程预准备完成：proxy 可见但命中穿透，hwnd=0x{self.proxy:X}")
         except Exception as exc:
             self._destroy_proxy(tag)
             self.prepared_frames = None
@@ -2702,13 +2700,13 @@ class _RecordingEdgeProxy:
             self.mag_hide(True)
         finally:
             self._log_cursor_state(tag + "-before-park")
-            self._park_persistent_proxy(True)
             if (self.entry_brake_active and
                     not self.entry_brake_manual and
                     self.entry_brake_deadline is not None and
                     time.perf_counter() >= self.entry_brake_deadline):
-                _log_cursor(f"入圈超过锁定时长，proxy 驻留完成后解锁 tag={tag}")
+                _log_cursor(f"入圈超过锁定时长，解锁后执行 proxy 驻留 tag={tag}")
                 self._release_entry_brake("进入流程收尾")
+            self._park_persistent_proxy(True)
             self._log_cursor_state(tag + "-after-park")
             self.inside = True
             self._log_cursor_state(tag + "-done")
