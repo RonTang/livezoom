@@ -59,6 +59,13 @@ class CursorProtocolTests(unittest.TestCase):
         self.assertEqual(source, 0x2002)
         self.assertEqual(lab.last_visible_source, 0x2002)
 
+    def test_hidden_inside_state_does_not_latch_default_arrow(self):
+        source = inspect.getsource(
+            livezoom._RecordingEdgeProxy.refresh_cursor_override)
+        self.assertIn("self.inside and self.cursor_display_hidden", source)
+        self.assertLess(source.index("return"),
+                        source.index("GetCursorInfo"))
+
     def test_arm_proxy_is_visible_for_ev_but_hit_through(self):
         source = inspect.getsource(livezoom._RecordingEdgeProxy.arm_zone)
         self.assertIn("show=True, hit=False", source)
@@ -67,6 +74,7 @@ class CursorProtocolTests(unittest.TestCase):
         source = inspect.getsource(
             livezoom._RecordingEdgeProxy._park_persistent_proxy)
         self.assertIn("style | WS_EX_TRANSPARENT", source)
+        self.assertIn("self.hidden_cursor_handle = handle", source)
         self.assertIn("user32.ShowWindow(self.proxy, 5)", source)
         self.assertNotIn("user32.ShowWindow(self.proxy, 0)", source.split(
             "def _park_persistent_proxy", 1)[0])
@@ -78,15 +86,49 @@ class CursorProtocolTests(unittest.TestCase):
         self.assertLess(source.index("self.system_guard.hide()"),
                         source.index("self._park_persistent_proxy(True)"))
 
-    def test_enter_submits_one_null_after_hide_and_before_role_restore(self):
+    def test_enter_hides_roles_before_proxy_activation(self):
         source = inspect.getsource(livezoom._RecordingEdgeProxy.enter_zone)
-        null_submission = "user32.SetCursor(None)"
-        self.assertEqual(source.count(null_submission), 1)
-        null_index = source.index(null_submission)
-        self.assertLess(source.index("self.mag_hide(True)"), null_index)
+        self.assertLess(source.index("self.mag_hide(True)"),
+                        source.index("self.system_guard.hide()"))
+        self.assertLess(source.index("self.system_guard.hide()"),
+                        source.index("_activate_prepared_proxy"))
         self.assertLess(
-            source.index("self._prime_proxy_cursor("), null_index)
-        self.assertLess(null_index, source.index("self.system_guard.hide()"))
+            source.index("self._refresh_cursor_owner_after_hide("),
+            source.index("_activate_prepared_proxy"))
+        self.assertNotIn("user32.SetCursor(None)", source)
+
+    def test_activation_submits_transparent_proxy_cursor(self):
+        source = inspect.getsource(
+            livezoom._RecordingEdgeProxy._activate_prepared_proxy)
+        self.assertIn("style & ~WS_EX_TRANSPARENT", source)
+        self.assertIn("user32.SetCursor(cursor_handle)", source)
+        self.assertIn("user32.ShowCursor(False)", source)
+        self.assertIn("user32.SetCursor(None)", source)
+
+    def test_inside_proxy_follows_cursor_and_keeps_hidden_handle(self):
+        source = inspect.getsource(
+            livezoom._RecordingEdgeProxy.follow_inside_proxy)
+        self.assertIn("self.hidden_cursor_handle", source)
+        self.assertIn("SetWindowPos(", source)
+        self.assertIn("WS_EX_TRANSPARENT", source)
+
+    def test_target_cursor_owner_is_refreshed_after_role_hide(self):
+        source = inspect.getsource(
+            livezoom._RecordingEdgeProxy._refresh_cursor_owner_after_hide)
+        self.assertIn("0x0020", source)
+        self.assertIn("SendMessageTimeoutW(", source)
+
+    def test_entry_hide_count_starts_before_boundary(self):
+        source = inspect.getsource(
+            livezoom._RecordingEdgeProxy.prepare_entry_hide)
+        self.assertIn("ENTRY_HIDE_AHEAD_PX", source)
+        self.assertIn("user32.ShowCursor(False)", source)
+        self.assertIn("outside_distance_squared", source)
+
+    def test_inside_proxy_preserves_input_passthrough(self):
+        source = inspect.getsource(
+            livezoom._RecordingEdgeProxy.follow_inside_proxy)
+        self.assertIn("style | WS_EX_TRANSPARENT", source)
 
     def test_leave_commits_ibeam_before_restoring_system_roles(self):
         source = inspect.getsource(livezoom._RecordingEdgeProxy.leave_zone)
@@ -95,22 +137,10 @@ class CursorProtocolTests(unittest.TestCase):
         self.assertLess(source.index("self._notify_frame(visible_copy"),
                         source.index("self.system_guard.restore("))
 
-    def test_cursor_core_is_identical_to_test_build(self):
-        methods = (
-            ("_RecordingEdgeProxy", "mag_hide"),
-            ("_RecordingEdgeProxy", "_activate_prepared_proxy"),
-            ("_RecordingEdgeProxy", "arm_zone"),
-            ("_RecordingEdgeProxy", "_park_persistent_proxy"),
-            ("_RecordingEdgeProxy", "enter_zone"),
-            ("RecordingCursorGuard", "_run"),
-        )
-        for class_name, method_name in methods:
-            with self.subTest(class_name=class_name, method_name=method_name):
-                actual = inspect.getsource(
-                    getattr(getattr(livezoom, class_name), method_name))
-                expected = inspect.getsource(
-                    getattr(getattr(reference, class_name), method_name))
-                self.assertEqual(actual, expected)
+    def test_unaffected_magnification_hide_matches_reference(self):
+        actual = inspect.getsource(livezoom._RecordingEdgeProxy.mag_hide)
+        expected = inspect.getsource(reference._RecordingEdgeProxy.mag_hide)
+        self.assertEqual(actual, expected)
 
 
 if __name__ == "__main__":

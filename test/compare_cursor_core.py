@@ -32,16 +32,33 @@ def main() -> int:
         ("_RecordingEdgeProxy", "enter_zone"),
         ("RecordingCursorGuard", "_run"),
     )
+    intentional_differences = {
+        ("_RecordingEdgeProxy", "_activate_prepared_proxy"),
+        ("_RecordingEdgeProxy", "_park_persistent_proxy"),
+        ("_RecordingEdgeProxy", "enter_zone"),
+        ("RecordingCursorGuard", "_run"),
+    }
+    unexpected_differences = []
     for class_name, method_name in methods:
         left = method_source(old, class_name, method_name)
         right = method_source(new, class_name, method_name)
         print(f"\n===== {class_name}.{method_name} =====")
+        if left == right:
+            print("IDENTICAL")
+            continue
         diff = difflib.unified_diff(
             left.splitlines(), right.splitlines(),
             fromfile=f"{old.name}:{class_name}.{method_name}",
             tofile=f"{new.name}:{class_name}.{method_name}",
             lineterm="")
-        print("\n".join(diff) if not left == right else "IDENTICAL")
+        if (class_name, method_name) in intentional_differences:
+            print("EXPECTED_DIVERGENCE")
+        else:
+            unexpected_differences.append(f"{class_name}.{method_name}")
+            print("\n".join(diff))
+    if unexpected_differences:
+        print("Unexpected differences: " + ", ".join(unexpected_differences))
+        return 1
     return 0
 
 
