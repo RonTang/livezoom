@@ -73,7 +73,7 @@ class CursorProtocolTests(unittest.TestCase):
     def test_parked_proxy_stays_visible_and_transparent_inside(self):
         source = inspect.getsource(
             livezoom._RecordingEdgeProxy._park_persistent_proxy)
-        self.assertIn("style | WS_EX_TRANSPARENT", source)
+        self.assertIn("style & ~WS_EX_TRANSPARENT", source)
         self.assertIn("self.hidden_cursor_handle = handle", source)
         self.assertIn("user32.ShowWindow(self.proxy, 5)", source)
         self.assertNotIn("user32.ShowWindow(self.proxy, 0)", source.split(
@@ -103,7 +103,7 @@ class CursorProtocolTests(unittest.TestCase):
         self.assertIn("style & ~WS_EX_TRANSPARENT", source)
         self.assertIn("user32.SetCursor(cursor_handle)", source)
         self.assertIn("user32.ShowCursor(False)", source)
-        self.assertIn("user32.SetCursor(None)", source)
+        self.assertNotIn("user32.SetCursor(None)", source)
 
     def test_inside_proxy_follows_cursor_and_keeps_hidden_handle(self):
         source = inspect.getsource(
@@ -125,10 +125,14 @@ class CursorProtocolTests(unittest.TestCase):
         self.assertIn("user32.ShowCursor(False)", source)
         self.assertIn("outside_distance_squared", source)
 
-    def test_inside_proxy_preserves_input_passthrough(self):
-        source = inspect.getsource(
+    def test_alt_drag_switches_inside_proxy_to_passthrough(self):
+        follow = inspect.getsource(
             livezoom._RecordingEdgeProxy.follow_inside_proxy)
-        self.assertIn("style | WS_EX_TRANSPARENT", source)
+        guard = inspect.getsource(
+            livezoom.RecordingCursorGuard.set_drag_passthrough)
+        self.assertIn("self.drag_passthrough", follow)
+        self.assertIn("WS_EX_TRANSPARENT", follow)
+        self.assertIn("self._drag_passthrough = bool(enabled)", guard)
 
     def test_leave_commits_ibeam_before_restoring_system_roles(self):
         source = inspect.getsource(livezoom._RecordingEdgeProxy.leave_zone)
@@ -136,6 +140,7 @@ class CursorProtocolTests(unittest.TestCase):
                         source.index("self.system_guard.restore("))
         self.assertLess(source.index("self._notify_frame(visible_copy"),
                         source.index("self.system_guard.restore("))
+        self.assertIn("owner-after-park", source)
 
     def test_unaffected_magnification_hide_matches_reference(self):
         actual = inspect.getsource(livezoom._RecordingEdgeProxy.mag_hide)

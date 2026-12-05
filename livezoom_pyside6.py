@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.28"
+__version__ = "0.37.29"
 
 import base64
 import ctypes
@@ -2049,6 +2049,8 @@ class _RecordingEdgeProxy:
         self.last_notify_handle = None
         self.hidden_cursor_handle = None
         self.cursor_display_hidden = False
+        self.drag_passthrough = False
+        self.cursor_owner_target = None
 
     def attach_zone(self, zone):
         if zone.key != self.zone.key:
@@ -2374,7 +2376,6 @@ class _RecordingEdgeProxy:
         user32.SetCursor(cursor_handle)
         count = user32.ShowCursor(False)
         self.cursor_display_hidden = True
-        user32.SetCursor(None)
         _log_cursor(f"proxy[{tag}] ShowCursor(FALSE) count={count}")
         _log_cursor(f"proxy[{tag}] 驻留窗口转为可命中")
 
@@ -2591,8 +2592,12 @@ class _RecordingEdgeProxy:
             state = "区外真实副本穿透预准备"
         user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, handle)
         style = user32.GetWindowLongPtrW(self.proxy, GWL_EXSTYLE)
-        _write_window_long(self.proxy, GWL_EXSTYLE,
-                           style | WS_EX_TRANSPARENT)
+        if inside and not self.drag_passthrough:
+            _write_window_long(self.proxy, GWL_EXSTYLE,
+                               style & ~WS_EX_TRANSPARENT)
+        else:
+            _write_window_long(self.proxy, GWL_EXSTYLE,
+                               style | WS_EX_TRANSPARENT)
         point = wt.POINT()
         if user32.GetCursorPos(ctypes.byref(point)):
             user32.SetWindowPos(self.proxy, wt.HWND(-1),
@@ -2616,9 +2621,11 @@ class _RecordingEdgeProxy:
             point.y - RECORDING_PROXY_SIZE // 2,
             RECORDING_PROXY_SIZE, RECORDING_PROXY_SIZE, SWP_NOACTIVATE)
         style = user32.GetWindowLongPtrW(self.proxy, GWL_EXSTYLE)
-        if not (style & WS_EX_TRANSPARENT):
-            _write_window_long(self.proxy, GWL_EXSTYLE,
-                               style | WS_EX_TRANSPARENT)
+        wanted = ((style | WS_EX_TRANSPARENT)
+                  if self.drag_passthrough else
+                  (style & ~WS_EX_TRANSPARENT))
+        if wanted != style:
+            _write_window_long(self.proxy, GWL_EXSTYLE, wanted)
         user32.SetClassLongPtrW(
             self.proxy, GCLP_HCURSOR, self.hidden_cursor_handle)
 
@@ -2697,6 +2704,7 @@ class _RecordingEdgeProxy:
             if not user32.GetCursorPos(ctypes.byref(point)):
                 raise ctypes.WinError(ctypes.get_last_error())
             cursor_owner = user32.WindowFromPoint(point)
+            self.cursor_owner_target = cursor_owner
             # SetSystemCursor 只替换系统角色；目标线程缓存的旧句柄必须让它
             # 重新处理一次 WM_SETCURSOR，才能在任何 proxy 可见事件前透明。
             self.system_guard.hide()
@@ -2891,6 +2899,9 @@ class _RecordingEdgeProxy:
                 self._park_persistent_proxy(
                     False, source or self.cursor_source,
                     prepared_handle=parked_visible)
+                if self.cursor_owner_target:
+                    self._refresh_cursor_owner_after_hide(
+                        self.cursor_owner_target, tag + "-owner-after-park")
                 if defer_arrow and 32512 in self.system_guard.dirty:
                     _log_cursor(
                         f"Arrow role 延迟恢复：{EXIT_ARROW_RESTORE_DELAY * 1000:.0f}ms")
@@ -3130,6 +3141,7 @@ class RecordingCursorGuard:
         self._registered = False
         self._proxy_class = None
         self._proxy_wndproc = None
+        self._drag_passthrough = False
         self._ready = threading.Event()
         self.ok = True
         self._thread = threading.Thread(
@@ -3160,6 +3172,11 @@ class RecordingCursorGuard:
     def set_enabled(self, enabled):
         with self._condition:
             self._enabled = bool(enabled) and self.ok
+            self._condition.notify_all()
+
+    def set_drag_passthrough(self, enabled):
+        with self._condition:
+            self._drag_passthrough = bool(enabled)
             self._condition.notify_all()
 
     def close(self):
@@ -3244,8 +3261,10 @@ class RecordingCursorGuard:
                         break
                     enabled = self._enabled
                     snapshot = self._snapshot
+                    drag_passthrough = self._drag_passthrough
                 lab = self._lab
                 lab.proxy_enabled = bool(enabled and snapshot is not None)
+                lab.drag_passthrough = drag_passthrough
                 if snapshot is not None:
                     lab.attach_zone(_LensZone(snapshot))
                 _recording_pump_messages(0)
@@ -6165,6 +6184,7 @@ def main():
         registered = {VK_H: bool(r1), VK_M: bool(r2)}
 
         def _on_alt(down):
+            recording_cursor.set_drag_passthrough(down)
             view.dispatch(lambda d=down: apply_click_through(
                 not d, "hook-down" if d else "hook-up"))
 
