@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.10"
+__version__ = "0.37.11"
 
 import base64
 import ctypes
@@ -825,31 +825,6 @@ def _is_tooltip_window(hwnd):
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
     return class_name.value in ("tooltips_class32", "MicrosoftWindowsTooltip")
-
-
-def _tooltip_process_name(hwnd):
-    pid = wt.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    proc = kernel32.OpenProcess(0x1000, False, pid.value)
-    if not proc:
-        return ""
-    try:
-        name = (wt.WCHAR * 260)()
-        size = wt.DWORD(260)
-        if not kernel32.QueryFullProcessImageNameW(proc, 0, name, ctypes.byref(size)):
-            return ""
-        return name.value.rsplit("\\", 1)[-1].lower()
-    finally:
-        kernel32.CloseHandle(proc)
-
-
-def _tooltip_covers_cursor(hwnd):
-    rect = wt.RECT()
-    point = wt.POINT()
-    if not (user32.GetWindowRect(hwnd, ctypes.byref(rect)) and
-            user32.GetCursorPos(ctypes.byref(point))):
-        return False
-    return rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom
 
 
 def _tooltip_overlaps_window(hwnd):
@@ -3225,15 +3200,12 @@ class RecordingCursorGuard:
 
 
 class TooltipHitThroughGuard:
-    """通用 tooltip 沿用 v0.9.1；记事本自命中 tooltip 穿透后恢复视觉一次。"""
+    """让标准 tooltip 在创建时永久穿透，避免 hover 时反复显示/隐藏。"""
     def __init__(self, cursor_guard, is_visible, get_host):
         self.cursor_guard = cursor_guard
         self.is_visible = is_visible
         self.get_host = get_host
         self.modified = set()
-        self.suppressed = set()
-        self.visual_rearmed = set()
-        self.expected_hides = set()
         self.hook = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
@@ -3245,24 +3217,39 @@ class TooltipHitThroughGuard:
                 self.get_host(), wt.HWND(-1), 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
+    def _cursor_over_lens(self):
+        rect = wt.RECT()
+        point = wt.POINT()
+        if not (user32.GetWindowRect(self.get_host(), ctypes.byref(rect)) and
+                user32.GetCursorPos(ctypes.byref(point))):
+            return False
+        return point_in_lens(
+            point.x, point.y, rect, CFG["diameter"], CFG["shape"],
+            CFG.get("rect_height"))
+
     def _make_hit_through(self, hwnd):
         if hwnd in self.modified:
-            return
+            return True
         ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
         if ex_style & WS_EX_TRANSPARENT:
-            return
+            return True
         if not ex_style & WS_EX_LAYERED:
-            return
+            return False
         self.modified.add(hwnd)
         try:
             _write_window_long(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TRANSPARENT)
+            user32.SetWindowPos(
+                hwnd, None, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                SWP_FRAMECHANGED)
         except _NATIVE_ERRORS as exc:
             self.modified.discard(hwnd)
             _log_cursor(f"tooltip 穿透失败 hwnd=0x{int(hwnd or 0):X}: {exc}")
-            return
+            return False
         actual = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
         _log_cursor(f"tooltip 循环修复 hwnd=0x{int(hwnd or 0):X} "
                     f"before=0x{ex_style:08X} after=0x{actual:08X}")
+        return bool(actual & WS_EX_TRANSPARENT)
 
     def _restore_one(self, hwnd):
         if hwnd not in self.modified:
@@ -3275,73 +3262,24 @@ class TooltipHitThroughGuard:
                 _log_cursor(f"tooltip 样式恢复失败 hwnd=0x{int(hwnd or 0):X}: {exc}")
         self.modified.discard(hwnd)
 
-    def _request_notepad_hide(self, hwnd):
-        was_visible = bool(user32.IsWindowVisible(hwnd))
-        if was_visible:
-            self.expected_hides.add(hwnd)
-        if not user32.ShowWindowAsync(hwnd, 0):
-            self.expected_hides.discard(hwnd)
-            _log_cursor(f"记事本 tooltip 异步隐藏失败 hwnd=0x{int(hwnd or 0):X}")
-
-    def _suppress_notepad_self_hit(self, hwnd, event_name):
-        if (not self.cursor_guard.roles_transparent or
-                _tooltip_process_name(hwnd) != "notepad.exe" or
-                not _tooltip_covers_cursor(hwnd)):
-            return False
-        self.suppressed.add(hwnd)
-        self._request_notepad_hide(hwnd)
-        _log_cursor(f"记事本 tooltip 定向抑制[{event_name}] hwnd=0x{int(hwnd or 0):X}")
-        return True
-
-    def _rearm_notepad_visual(self, hwnd):
-        if hwnd in self.visual_rearmed:
-            return
-        self.visual_rearmed.add(hwnd)
-        self._make_hit_through(hwnd)
-        actual = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
-        if not actual & WS_EX_TRANSPARENT:
-            _log_cursor(f"记事本 tooltip 穿透未确认，保持隐藏 hwnd=0x{int(hwnd or 0):X} "
-                        f"after=0x{actual:08X}")
-            return
-        if user32.ShowWindowAsync(hwnd, 4):
-            _log_cursor(f"记事本 tooltip 穿透后恢复视觉 hwnd=0x{int(hwnd or 0):X}")
-        else:
-            _log_cursor(f"记事本 tooltip 恢复视觉失败，保持隐藏 hwnd=0x{int(hwnd or 0):X}")
-
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         if event == 0x8001:
-            self.suppressed.discard(hwnd)
-            self.visual_rearmed.discard(hwnd)
-            self.expected_hides.discard(hwnd)
             self.modified.discard(hwnd)
             return
         if not _is_tooltip_window(hwnd):
             return
         if event == 0x8000:
-            self._suppress_notepad_self_hit(hwnd, "CREATE")
+            # 在首次显示前完成样式修改。若等 SHOW 后再切换，Windows 会重新
+            # 计算 hover 命中，导致 tooltip 自己触发 SHOW/HIDE 闪烁循环。
+            self._make_hit_through(hwnd)
             return
         if event == 0x8002:
             self._raise_lens()
-            if hwnd in self.visual_rearmed:
-                actual = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
-                if not actual & WS_EX_TRANSPARENT:
-                    self._request_notepad_hide(hwnd)
-                return
-            if hwnd in self.suppressed:
-                self._rearm_notepad_visual(hwnd)
-                return
-            if self._suppress_notepad_self_hit(hwnd, "SHOW"):
-                self._rearm_notepad_visual(hwnd)
-                return
-            if self.cursor_guard.roles_transparent:
-                self._make_hit_through(hwnd)
-        elif event == 0x8003:
-            if hwnd in self.expected_hides:
-                self.expected_hides.discard(hwnd)
-                return
-            self.suppressed.discard(hwnd)
-            self.visual_rearmed.discard(hwnd)
-            self._restore_one(hwnd)
+            # 兼容安装 hook 前就已创建的 tooltip；保留穿透样式直到窗口销毁。
+            if not self._make_hit_through(hwnd) and self._cursor_over_lens():
+                # 非分层 tooltip 无法可靠设置穿透时，只隐藏，不在 SHOW/HIDE
+                # 之间反复重建窗口；鼠标离开镜头后由宿主自然重新触发提示。
+                user32.ShowWindowAsync(hwnd, 0)
 
     def install(self):
         self.hook = user32.SetWinEventHook(
@@ -3353,9 +3291,6 @@ class TooltipHitThroughGuard:
     def close(self):
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
-        self.suppressed.clear()
-        self.visual_rearmed.clear()
-        self.expected_hides.clear()
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
