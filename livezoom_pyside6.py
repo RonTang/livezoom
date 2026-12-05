@@ -12,7 +12,7 @@ WGC 采集桌面，QOpenGLWidget 直接执行 GL-Lanczos / NVIDIA NIS 着色器�
 配置: 修改下方 CFG；更新日志见 README.md 的“更新日志”分区。
 """
 
-__version__ = "0.37.11"
+__version__ = "0.37.12"
 
 import base64
 import ctypes
@@ -3200,12 +3200,13 @@ class RecordingCursorGuard:
 
 
 class TooltipHitThroughGuard:
-    """让标准 tooltip 在创建时永久穿透，避免 hover 时反复显示/隐藏。"""
+    """让标准 tooltip 穿透；鼠标位于镜头内时持续抑制其显示。"""
     def __init__(self, cursor_guard, is_visible, get_host):
         self.cursor_guard = cursor_guard
         self.is_visible = is_visible
         self.get_host = get_host
         self.modified = set()
+        self.suppressed = set()
         self.hook = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
@@ -3251,6 +3252,15 @@ class TooltipHitThroughGuard:
                     f"before=0x{ex_style:08X} after=0x{actual:08X}")
         return bool(actual & WS_EX_TRANSPARENT)
 
+    def _suppress_while_over_lens(self, hwnd):
+        first = hwnd not in self.suppressed
+        self.suppressed.add(hwnd)
+        ok = bool(user32.ShowWindowAsync(hwnd, 0))
+        if first:
+            _log_cursor(
+                f"tooltip 镜内抑制 hwnd=0x{int(hwnd or 0):X} ok={ok}")
+        return ok
+
     def _restore_one(self, hwnd):
         if hwnd not in self.modified:
             return
@@ -3265,6 +3275,7 @@ class TooltipHitThroughGuard:
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         if event == 0x8001:
             self.modified.discard(hwnd)
+            self.suppressed.discard(hwnd)
             return
         if not _is_tooltip_window(hwnd):
             return
@@ -3274,12 +3285,22 @@ class TooltipHitThroughGuard:
             self._make_hit_through(hwnd)
             return
         if event == 0x8002:
+            over_lens = self._cursor_over_lens()
+            ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+            _log_cursor(
+                f"tooltip SHOW hwnd=0x{int(hwnd or 0):X} "
+                f"over_lens={over_lens} ex=0x{ex_style:08X}")
+            if over_lens:
+                # SHOW 后才改穿透仍可能留下重绘窗口。镜内直接保持隐藏，
+                # 不给宿主重复 SHOW/HIDE 的机会，也不再反复抬高镜头。
+                self._suppress_while_over_lens(hwnd)
+                return
+            self.suppressed.discard(hwnd)
             self._raise_lens()
             # 兼容安装 hook 前就已创建的 tooltip；保留穿透样式直到窗口销毁。
-            if not self._make_hit_through(hwnd) and self._cursor_over_lens():
-                # 非分层 tooltip 无法可靠设置穿透时，只隐藏，不在 SHOW/HIDE
-                # 之间反复重建窗口；鼠标离开镜头后由宿主自然重新触发提示。
-                user32.ShowWindowAsync(hwnd, 0)
+            self._make_hit_through(hwnd)
+        elif event == 0x8003:
+            _log_cursor(f"tooltip HIDE hwnd=0x{int(hwnd or 0):X}")
 
     def install(self):
         self.hook = user32.SetWinEventHook(
@@ -3294,6 +3315,7 @@ class TooltipHitThroughGuard:
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
+        self.suppressed.clear()
 
 
 # ------------------------- WGC 共用的 D3D11 类型 -------------------------
