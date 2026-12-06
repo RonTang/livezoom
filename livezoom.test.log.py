@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log10"
+__version__ = "0.34.45-log11"
 
 import base64
 import ctypes
@@ -896,6 +896,16 @@ def _format_probe(probe):
         f"visible={probe['visible']} topmost={probe['topmost']} "
         f"ex=0x{probe['ex']:08X} owner=0x{probe['owner']:X} "
         f"rect=({left},{top},{right},{bottom})")
+
+
+def _probe_is_office(probe):
+    if probe is None:
+        return False
+    title_l = probe["title"].lower()
+    return (
+        probe["proc"] in _WORD_PROCESS_NAMES or
+        "microsoft word" in title_l or
+        "wps office" in title_l)
 
 
 def _cursor_window_probe():
@@ -3745,16 +3755,8 @@ class TooltipHitThroughGuard:
         target_probe = _window_probe(cursor_target, force_process=True)
         root_probe = _window_probe(cursor_root, force_process=True)
 
-        def is_office(probe):
-            if probe is None:
-                return False
-            title_l = probe["title"].lower()
-            return (
-                probe["proc"] in _WORD_PROCESS_NAMES or
-                "microsoft word" in title_l or
-                "wps office" in title_l)
-
-        if not (is_office(target_probe) or is_office(root_probe)):
+        if not (_probe_is_office(target_probe) or
+                _probe_is_office(root_probe)):
             return False
         host = int(self.get_host() or 0)
         if not host:
@@ -3800,6 +3802,26 @@ class TooltipHitThroughGuard:
                 _log_dropdown(
                     f"CLICK WATCH done calls={calls} "
                     f"successes={successes} max_us={max_us:.1f}")
+
+    def office_fallback_raise_if_needed(self):
+        """把旧全局轮询收窄为：仅光标位于 Word/WPS 时执行。"""
+        if not self.is_visible():
+            return False
+        point, cursor_target, cursor_text = _cursor_window_probe()
+        cursor_root = int(
+            user32.GetAncestor(cursor_target, GA_ROOT) or cursor_target)
+        target_probe = _window_probe(cursor_target, force_process=True)
+        root_probe = _window_probe(cursor_root, force_process=True)
+        if not (_probe_is_office(target_probe) or
+                _probe_is_office(root_probe)):
+            return False
+        started = time.perf_counter()
+        result = self._raise_host_topmost()
+        _log_dropdown(
+            f"OFFICE FALLBACK result={result} pos=({point.x},{point.y}) "
+            f"target={cursor_text} "
+            f"call_us={(time.perf_counter() - started) * 1_000_000:.1f}")
+        return result
 
     def install(self):
         self.click_watch_thread = threading.Thread(
@@ -5387,6 +5409,7 @@ def main():
     click_through = True
     render_click_through_hwnds = set()
     lens_render_hwnds = set()
+    tooltip_guard_ref = {"guard": None}
     last_render_click_through_sync = 0.0
     frame_id = 0
     inflight = 0
@@ -5882,6 +5905,9 @@ def main():
                         and not user32.IsWindowVisible(get_host())):
                     print("[lens-wd] 窗口异常不可见，强制恢复", flush=True)
                     user32.ShowWindow(get_host(), 4)
+                guard = tooltip_guard_ref["guard"]
+                if guard is not None:
+                    guard.office_fallback_raise_if_needed()
             except Exception:
                 traceback.print_exc()
             time.sleep(0.3)
@@ -6049,6 +6075,7 @@ def main():
         # 提示创建后立即把镜头盖回上方；state_loop 只处理仍未盖住的异常情况。
         tooltip_guard = TooltipHitThroughGuard(
             recording_cursor, lambda: visible, get_host)
+        tooltip_guard_ref["guard"] = tooltip_guard
         tooltip_guard.install()
         if install_mouse_ll_hook(tooltip_guard.raise_for_office_pointer):
             print("[dropdown] 鼠标点击快路径已启用", flush=True)
@@ -6069,6 +6096,7 @@ def main():
                 user32.TranslateMessage(ctypes.byref(msg))  # 托盘窗口消息需要分发
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            tooltip_guard_ref["guard"] = None
             tooltip_guard.close()
             for vk, hotkey_id in ((VK_H, HOTKEY_TOGGLE), (VK_M, HOTKEY_WAKE)):
                 if registered[vk]:
