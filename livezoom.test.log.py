@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log6"
+__version__ = "0.34.45-log7"
 
 import base64
 import ctypes
@@ -825,7 +825,8 @@ def _is_tooltip_window(hwnd):
     user32.GetClassNameW(hwnd, class_name, len(class_name))
     return class_name.value in (
         "tooltips_class32", "MicrosoftWindowsTooltip", "Net UI Tool Window",
-        "Qt5QWindowToolTipSaveBits")
+        "OfficeTooltip", "Qt5QWindowToolTipSaveBits",
+        "Qt5QWindowToolSaveBits")
 
 
 _WORD_PROCESS_NAMES = {"winword.exe", "wps.exe"}
@@ -3671,7 +3672,7 @@ class TooltipHitThroughGuard:
     def _make_hit_through(self, hwnd):
         class_name = (wt.WCHAR * 256)()
         user32.GetClassNameW(hwnd, class_name, len(class_name))
-        if class_name.value.startswith("Qt5QWindowToolTip"):
+        if class_name.value.startswith("Qt5QWindowTool"):
             return
         if hwnd in self.modified:
             return
