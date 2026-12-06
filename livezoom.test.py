@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.50"
+__version__ = "0.34.51"
 
 import base64
 import ctypes
@@ -3868,7 +3868,7 @@ class TooltipHitThroughGuard:
         if not (_window_is_office(target) or
                 _window_is_office(foreground_root)):
             if self.helper_window_state:
-                self._log_tooltip("HELPER_SCOPE exit")
+                _log_tooltip("HELPER_SCOPE exit")
                 self.helper_window_state.clear()
                 self.helper_z_state = None
             return
@@ -3984,7 +3984,7 @@ class TooltipHitThroughGuard:
                 capture_excluded = hwnd in self.capture_overlays
             if above or contains_cursor:
                 changed_helpers.append(hwnd)
-            self._log_tooltip(
+            _log_tooltip(
                 f"HELPER_WINDOW capture_excluded={capture_excluded} "
                 f"overlap={overlap} above_lens={above} "
                 f"cursor_inside={contains_cursor} "
@@ -4005,7 +4005,7 @@ class TooltipHitThroughGuard:
         z_changed = z_signature != self.helper_z_state
         if z_signature != self.helper_z_state:
             self.helper_z_state = z_signature
-            self._log_tooltip(
+            _log_tooltip(
                 f"HELPER_Z_ABOVE cursor=({point.x},{point.y}) "
                 f"target=0x{target:X} foreground=0x{foreground:X} "
                 f"windows={' > '.join(z_windows) if z_windows else 'none'}")
@@ -4021,7 +4021,7 @@ class TooltipHitThroughGuard:
                 self.helper_snapshot_count += 1
                 changed_text = ",".join(
                     f"0x{hwnd:X}" for hwnd in changed_helpers[:8]) or "z-only"
-                self._log_tooltip(
+                _log_tooltip(
                     f"HELPER_SNAPSHOT path={path!r} "
                     f"changed={changed_text} z_changed={z_changed}")
 
