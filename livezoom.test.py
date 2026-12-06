@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.52"
+__version__ = "0.34.53"
 
 import base64
 import ctypes
@@ -99,6 +99,10 @@ user32.EnumChildWindows.argtypes = [wt.HWND, ctypes.c_void_p, wt.LPARAM]
 user32.EnumChildWindows.restype = wt.BOOL
 user32.GetParent.argtypes = [wt.HWND]
 user32.GetParent.restype = wt.HWND
+user32.GetLayeredWindowAttributes.argtypes = [
+    wt.HWND, ctypes.POINTER(wt.DWORD),
+    ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(wt.DWORD)]
+user32.GetLayeredWindowAttributes.restype = wt.BOOL
 user32.IsIconic.argtypes = [wt.HWND]
 user32.IsIconic.restype = wt.BOOL
 user32.PaintDesktop.argtypes = [wt.HDC]
@@ -1004,6 +1008,15 @@ def _tooltip_window_diag(hwnd):
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     window_style = user32.GetWindowLongPtrW(hwnd, -16) & 0xFFFFFFFF
     ex_style = user32.GetWindowLongPtrW(hwnd, -20) & 0xFFFFFFFF
+    layered_text = "layered=False"
+    if ex_style & WS_EX_LAYERED:
+        color_key, alpha, flags = wt.DWORD(), ctypes.c_ubyte(), wt.DWORD()
+        layered_ok = bool(user32.GetLayeredWindowAttributes(
+            hwnd, ctypes.byref(color_key), ctypes.byref(alpha),
+            ctypes.byref(flags)))
+        layered_text = (
+            f"layered={layered_ok} alpha={alpha.value} "
+            f"lflags=0x{flags.value:08X} key=0x{color_key.value:08X}")
     return (
         f"hwnd=0x{hwnd:X} parent=0x{parent:X} root=0x{root:X} "
         f"owner=0x{owner:X} "
@@ -1012,7 +1025,7 @@ def _tooltip_window_diag(hwnd):
         f"visible={bool(user32.IsWindowVisible(hwnd))} "
         f"cloaked={_is_cloaked_window(hwnd)} "
         f"topmost={bool(ex_style & 0x8)} style=0x{window_style:08X} "
-        f"ex=0x{ex_style:08X} "
+        f"ex=0x{ex_style:08X} {layered_text} "
         f"rect=({rect.left},{rect.top},{rect.right},{rect.bottom})")
 
 
@@ -3731,8 +3744,14 @@ class TooltipHitThroughGuard:
         self.tooltip_log_suppressed = {}
         self.helper_window_state = {}
         self.helper_z_state = None
+        self.helper_inspect_lock = threading.Lock()
         self.helper_snapshot_last = 0.0
         self.helper_snapshot_count = 0
+        self.helper_burst_ready = threading.Event()
+        self.helper_burst_stop = threading.Event()
+        self.helper_burst_last = 0.0
+        self.helper_burst_reason = ""
+        self.helper_burst_thread = None
         self.hook = None
         self.office_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3795,7 +3814,51 @@ class TooltipHitThroughGuard:
             current = user32.GetWindow(current, GW_HWNDPREV)
         return False
 
-    def inspect_office_helpers(self):
+    def _request_helper_burst(self, reason):
+        if not self.is_visible():
+            return
+        now = time.perf_counter()
+        if now - self.helper_burst_last < 1.0:
+            return
+        self.helper_burst_last = now
+        self.helper_burst_reason = reason
+        self.helper_burst_ready.set()
+
+    def _helper_burst_loop(self):
+        while not self.helper_burst_stop.is_set():
+            if not self.helper_burst_ready.wait(0.5):
+                continue
+            self.helper_burst_ready.clear()
+            reason = self.helper_burst_reason
+            started = time.perf_counter()
+            frames = 0
+            for index in range(8):
+                if self.helper_burst_stop.is_set():
+                    break
+                self.inspect_office_helpers(capture=False)
+                host = int(self.get_host() or 0)
+                rect = wt.RECT()
+                if (host and self.helper_snapshot_count < 200 and
+                        user32.GetWindowRect(host, ctypes.byref(rect))):
+                    path = _capture_helper_snapshot(
+                        rect.left - 240, rect.top - 240,
+                        rect.right + 240, rect.bottom + 240)
+                    if path:
+                        self.helper_snapshot_count += 1
+                        frames += 1
+                        _log_tooltip(
+                            f"HELPER_BURST_FRAME reason={reason!r} "
+                            f"index={index} path={path!r}")
+                self.helper_burst_stop.wait(0.05)
+            _log_tooltip(
+                f"HELPER_BURST_DONE reason={reason!r} frames={frames} "
+                f"elapsed_us={(time.perf_counter() - started) * 1e6:.1f}")
+
+    def inspect_office_helpers(self, capture=True):
+        with self.helper_inspect_lock:
+            self._inspect_office_helpers(capture)
+
+    def _inspect_office_helpers(self, capture=True):
         """低噪声记录 Office 顶层/子窗口状态变化，定位轻量 helper tip。"""
         host = int(self.get_host() or 0)
         if not host or not self.is_visible():
@@ -3949,7 +4012,7 @@ class TooltipHitThroughGuard:
                 f"target=0x{target:X} foreground=0x{foreground:X} "
                 f"windows={' > '.join(z_windows) if z_windows else 'none'}")
         now = time.perf_counter()
-        if ((changed_helpers or z_changed) and
+        if (capture and (changed_helpers or z_changed) and
                 now - self.helper_snapshot_last >= 0.5 and
                 self.helper_snapshot_count < 200):
             self.helper_snapshot_last = now
@@ -4131,6 +4194,8 @@ class TooltipHitThroughGuard:
              after_above, result, attempts),
             message,
             min_interval=0.05)
+        self._request_helper_burst(
+            f"{'word' if is_word else 'wps'}-{_WORD_EVENT_NAMES.get(event, hex(event))}")
         if is_word:
             _log_word_submenu(message)
 
@@ -4179,6 +4244,8 @@ class TooltipHitThroughGuard:
             f"action={action} above_after={above_after} "
             f"window={_tooltip_window_diag(hwnd_value)} "
             f"lens={_tooltip_window_diag(host)}")
+        if event in (0x8000, 0x8002):
+            self._request_helper_burst(f"tooltip-{event_name}")
 
     def fallback_raise_if_needed(self):
         """300ms 低频兜底：仅当已记录的 tooltip 仍实际压在镜头之上才调用。"""
@@ -4214,6 +4281,10 @@ class TooltipHitThroughGuard:
         self.click_watch_thread = threading.Thread(
             target=self._click_watch_loop, daemon=True)
         self.click_watch_thread.start()
+        self.helper_burst_thread = threading.Thread(
+            target=self._helper_burst_loop,
+            name="office-helper-snapshot-burst", daemon=True)
+        self.helper_burst_thread.start()
         self.hook = user32.SetWinEventHook(
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
         self.office_hook = user32.SetWinEventHook(
@@ -4229,9 +4300,14 @@ class TooltipHitThroughGuard:
         self._clear_click_watch()
         self.click_watch_stop.set()
         self.click_watch_ready.set()
+        self.helper_burst_stop.set()
+        self.helper_burst_ready.set()
         if self.click_watch_thread is not None:
             self.click_watch_thread.join(timeout=0.25)
             self.click_watch_thread = None
+        if self.helper_burst_thread is not None:
+            self.helper_burst_thread.join(timeout=0.5)
+            self.helper_burst_thread = None
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
         with self.fallback_lock:
