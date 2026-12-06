@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log2"
+__version__ = "0.34.45-log3"
 
 import base64
 import ctypes
@@ -52,6 +52,8 @@ user32.GetCapture.argtypes = []
 user32.GetCapture.restype = wt.HWND
 user32.WindowFromPoint.argtypes = [wt.POINT]
 user32.WindowFromPoint.restype = wt.HWND
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 user32.SetCursorPos.restype = wt.BOOL
 user32.ClipCursor.argtypes = [ctypes.c_void_p]
@@ -455,6 +457,7 @@ VK_H, VK_M = 0x48, 0x4D
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
 GW_HWNDPREV = 3                # Z 序中紧邻当前窗口上方的窗口
 GW_OWNER = 4                   # owner 窗口
+GA_ROOT = 2                    # GetAncestor：顶层根窗口
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOMOVE = 0x0004, 0x0010, 0x0001, 0x0002
 WS_EX_TOPMOST = 0x00000008
 
@@ -867,7 +870,20 @@ def _cursor_window_probe():
     target = int(user32.WindowFromPoint(point) or 0)
     probe = _window_probe(target, force_process=True)
     description = _format_probe(probe) if probe is not None else "none"
-    return point, description
+    return point, target, description
+
+
+def _all_top_level_windows():
+    windows = []
+    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def collect(hwnd, _):
+        windows.append(int(hwnd or 0))
+        return True
+
+    callback = callback_type(collect)
+    user32.EnumWindows(callback, 0)
+    return windows
 
 
 def _is_lens_render_window_identity(hwnd):
@@ -3514,6 +3530,8 @@ class TooltipHitThroughGuard:
         self.fallback_tooltips = set()
         self.fallback_lock = threading.Lock()
         self.probe_windows = {}
+        self.office_probe_until = 0.0
+        self.snapshot_signature = None
         self.hook = None
         self.menu_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3642,7 +3660,7 @@ class TooltipHitThroughGuard:
             return
         hwnd_value = int(hwnd or 0)
         probe = _window_probe(hwnd_value, force_process=True)
-        point, cursor_target = _cursor_window_probe()
+        point, _cursor_target_hwnd, cursor_target = _cursor_window_probe()
         host = int(self.get_host() or 0)
         host_rect = wt.RECT()
         host_rect_text = "none"
@@ -3665,6 +3683,111 @@ class TooltipHitThroughGuard:
             f"recognized={_is_tooltip_window(hwnd_value)} "
             f"overlap={overlap} above_host={above} "
             f"lens_rect={host_rect_text}")
+
+    def _windows_above_host(self, host):
+        above = []
+        current = user32.GetWindow(host, GW_HWNDPREV)
+        for _ in range(self.FALLBACK_Z_LIMIT):
+            if not current:
+                break
+            current_value = int(current)
+            if user32.IsWindowVisible(current_value):
+                above.append(current_value)
+            current = user32.GetWindow(current, GW_HWNDPREV)
+        return above
+
+    def log_office_menu_snapshot(self):
+        """无 SHOW/菜单事件时，低频抓取 Word/WPS 实际窗口和镜头上方窗口。"""
+        if not self.is_visible():
+            return
+        now = time.perf_counter()
+        foreground = int(user32.GetForegroundWindow() or 0)
+        foreground_probe = (
+            _window_probe(foreground, force_process=True)
+            if foreground else None)
+        point, cursor_target, cursor_text = _cursor_window_probe()
+        cursor_root = int(
+            user32.GetAncestor(cursor_target, GA_ROOT) or cursor_target)
+        cursor_root_probe = (
+            _window_probe(cursor_root, force_process=True)
+            if cursor_root else None)
+
+        def is_office(probe):
+            if probe is None:
+                return False
+            title_l = probe["title"].lower()
+            return (
+                probe["proc"] in _WORD_PROCESS_NAMES or
+                "microsoft word" in title_l or
+                "wps office" in title_l)
+
+        if is_office(foreground_probe) or is_office(cursor_root_probe):
+            self.office_probe_until = now + 3.0
+        if now > self.office_probe_until:
+            return
+
+        host = int(self.get_host() or 0)
+        if not host:
+            return
+        host_rect = wt.RECT()
+        if not user32.GetWindowRect(host, ctypes.byref(host_rect)):
+            return
+        host_rect_text = (
+            f"({host_rect.left},{host_rect.top},"
+            f"{host_rect.right},{host_rect.bottom})")
+        above = self._windows_above_host(host)
+        above_set = set(above)
+        windows = []
+        for hwnd in _all_top_level_windows():
+            if not hwnd or hwnd == host:
+                continue
+            probe = _window_probe(hwnd, force_process=hwnd in above_set)
+            if probe is None or not probe["visible"]:
+                continue
+            class_l = probe["class"].lower()
+            if (class_l.startswith("livezoom_") or
+                    class_l.startswith("pyminiwebviewframeless_") or
+                    class_l == "livezoom_tray_v1"):
+                continue
+            is_office_window = (
+                probe["proc"] in _WORD_PROCESS_NAMES or
+                "microsoft word" in probe["title"].lower() or
+                "wps office" in probe["title"].lower())
+            looks_popup = any(
+                hint in class_l or hint in probe["title"].lower()
+                for hint in _POPUP_CLASS_HINTS)
+            left, top, right, bottom = probe["rect"]
+            overlap = not (
+                right <= host_rect.left or left >= host_rect.right or
+                bottom <= host_rect.top or top >= host_rect.bottom)
+            above_host = hwnd in above_set
+            if not (is_office_window or looks_popup or above_host):
+                continue
+            windows.append(
+                f"[{_format_probe(probe)} overlap={overlap} "
+                f"above_host={above_host}]")
+        windows.sort()
+        signature = (
+            foreground,
+            cursor_target,
+            cursor_root,
+            tuple(windows),
+        )
+        if signature == self.snapshot_signature:
+            return
+        self.snapshot_signature = signature
+        foreground_text = (
+            _format_probe(foreground_probe)
+            if foreground_probe is not None else "none")
+        root_text = (
+            _format_probe(cursor_root_probe)
+            if cursor_root_probe is not None else "none")
+        _log_dropdown(
+            f"SNAPSHOT foreground={foreground_text} "
+            f"cursor=({point.x},{point.y}) cursor_target={cursor_text} "
+            f"cursor_root={root_text} lens_rect={host_rect_text} "
+            f"above={' | '.join(f'0x{hwnd:X}' for hwnd in above)} "
+            f"windows={' || '.join(windows) if windows else 'none'}")
 
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         self._log_probe_event(event, hwnd, _object, _child)
@@ -5807,6 +5930,7 @@ def main():
                 guard = tooltip_guard_ref["guard"]
                 if guard is not None:
                     guard.fallback_raise_if_needed()
+                    guard.log_office_menu_snapshot()
             except Exception:
                 traceback.print_exc()
             time.sleep(0.3)
