@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log1"
+__version__ = "0.34.45-log2"
 
 import base64
 import ctypes
@@ -773,6 +773,10 @@ _POPUP_CLASS_HINTS = (
     "mso", "net ui", "tooltip", "menu", "popup", "drop", "shadow",
     "#32768", "qt5")
 _EVENT_NAMES = {
+    0x0004: "MENUSTART",
+    0x0005: "MENUEND",
+    0x0006: "MENUPOPUPSTART",
+    0x0007: "MENUPOPUPEND",
     0x8000: "CREATE",
     0x8001: "DESTROY",
     0x8002: "SHOW",
@@ -801,7 +805,7 @@ def _process_exe_name(pid):
         kernel32.CloseHandle(proc)
 
 
-def _window_probe(hwnd):
+def _window_probe(hwnd, force_process=False):
     hwnd = int(hwnd or 0)
     if not hwnd:
         return None
@@ -820,7 +824,8 @@ def _window_probe(hwnd):
     width = rect.right - rect.left
     height = rect.bottom - rect.top
     process_name = ""
-    if looks_popup or (0 < width <= 1600 and 0 < height <= 1200):
+    if (force_process or looks_popup or
+            (0 < width <= 1600 and 0 < height <= 1200)):
         process_name = _process_exe_name(pid.value)
     style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
     return {
@@ -854,6 +859,15 @@ def _format_probe(probe):
         f"visible={probe['visible']} topmost={probe['topmost']} "
         f"ex=0x{probe['ex']:08X} owner=0x{probe['owner']:X} "
         f"rect=({left},{top},{right},{bottom})")
+
+
+def _cursor_window_probe():
+    point = wt.POINT()
+    user32.GetCursorPos(ctypes.byref(point))
+    target = int(user32.WindowFromPoint(point) or 0)
+    probe = _window_probe(target, force_process=True)
+    description = _format_probe(probe) if probe is not None else "none"
+    return point, description
 
 
 def _is_lens_render_window_identity(hwnd):
@@ -3501,9 +3515,13 @@ class TooltipHitThroughGuard:
         self.fallback_lock = threading.Lock()
         self.probe_windows = {}
         self.hook = None
+        self.menu_hook = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
             wt.DWORD, wt.DWORD)(self._on_event)
+        self.menu_callback = ctypes.WINFUNCTYPE(
+            None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
+            wt.DWORD, wt.DWORD)(self._on_menu_event)
 
     def _remember_fallback(self, hwnd):
         hwnd = int(hwnd or 0)
@@ -3618,6 +3636,36 @@ class TooltipHitThroughGuard:
             f"overlap={overlap} above_host={above} "
             f"lens_rect={host_rect_text}")
 
+    def _on_menu_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
+        event_name = _EVENT_NAMES.get(event)
+        if event_name is None:
+            return
+        hwnd_value = int(hwnd or 0)
+        probe = _window_probe(hwnd_value, force_process=True)
+        point, cursor_target = _cursor_window_probe()
+        host = int(self.get_host() or 0)
+        host_rect = wt.RECT()
+        host_rect_text = "none"
+        if (host and
+                user32.GetWindowRect(host, ctypes.byref(host_rect))):
+            host_rect_text = (
+                f"({host_rect.left},{host_rect.top},"
+                f"{host_rect.right},{host_rect.bottom})")
+        probe_text = _format_probe(probe) if probe is not None else "none"
+        overlap = bool(
+            probe is not None and probe["visible"] and
+            self._tooltip_overlaps_host(hwnd_value))
+        above = bool(
+            probe is not None and host and probe["visible"] and
+            self._tooltip_is_above_host(hwnd_value, host))
+        _log_dropdown(
+            f"SYSTEM {event_name} object={int(_object or 0)} "
+            f"child={int(_child or 0)} event={probe_text} "
+            f"cursor=({point.x},{point.y}) cursor_target={cursor_target} "
+            f"recognized={_is_tooltip_window(hwnd_value)} "
+            f"overlap={overlap} above_host={above} "
+            f"lens_rect={host_rect_text}")
+
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         self._log_probe_event(event, hwnd, _object, _child)
         if event == 0x8001:  # DESTROY：只清理登记，不访问已销毁窗口样式。
@@ -3683,9 +3731,14 @@ class TooltipHitThroughGuard:
     def install(self):
         self.hook = user32.SetWinEventHook(
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
+        self.menu_hook = user32.SetWinEventHook(
+            0x0004, 0x0007, None,
+            ctypes.cast(self.menu_callback, ctypes.c_void_p), 0, 0, 0)
         if not self.hook:
             print("[tooltip] WinEventHook 安装失败，保留其余功能", flush=True)
-        return bool(self.hook)
+        if not self.menu_hook:
+            print("[dropdown] menu WinEventHook 安装失败", flush=True)
+        return bool(self.hook and self.menu_hook)
 
     def close(self):
         for hwnd in list(self.modified):
@@ -3695,6 +3748,9 @@ class TooltipHitThroughGuard:
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
+        if self.menu_hook:
+            user32.UnhookWinEvent(self.menu_hook)
+            self.menu_hook = None
 
 
 # ------------------------- WGC 共用的 D3D11 类型 -------------------------
