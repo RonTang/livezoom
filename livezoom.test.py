@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45"
+__version__ = "0.34.46"
 
 import base64
 import ctypes
@@ -380,7 +380,8 @@ CFG = {
                             # auto=先探测 10 帧锁定，之后每 900 帧重探（内容类型可能变）
     "perf_log": True,           # 每 300 帧打印各阶段耗时，实机调优用
     "filter_fps": 30,           # 镜头下方窗口的后台重绘帧率；前台鼠标抓帧不等待重绘
-    "filter_margin": 96,        # 背景帧四周预抓余量（物理像素）：覆盖拖动两帧之间的位移
+    "filter_margin": 192,       # 背景帧四周预抓余量（物理像素）：覆盖背景刷新与拖动位移
+    "filter_mask_margin": 192,  # 遮挡区扩边（物理像素）：覆盖 WGC 帧相对当前窗口的时延
     "exclude_from_capture": False, # 默认录屏可见；
                                 # False=保持 WDA_NONE，重叠区用 PrintWindow 实时重建镜头下方内容
     "capture_border": False,      # WGC 采集时屏幕四周的黄色提示边框；托盘可切换
@@ -1092,7 +1093,7 @@ class AsyncWindowFilter:
                 try:
                     rc = wt.RECT()
                     if user32.GetWindowRect(self.get_host(), ctypes.byref(rc)) and rc.right > rc.left and rc.bottom > rc.top:
-                        pad = max(0, int(CFG.get("filter_margin", 96))) if self.fast else 0
+                        pad = max(0, int(CFG.get("filter_margin", 192))) if self.fast else 0
                         rect = (rc.left - pad, rc.top - pad,
                                 rc.right + pad, rc.bottom + pad)
                         captured = mag.grab(rect) if mag.ok else None
@@ -1207,8 +1208,16 @@ class AsyncWindowFilter:
         lr = wt.RECT()
         if not user32.GetWindowRect(lens_hwnd, ctypes.byref(lr)):
             return
-        left = max(x, lr.left); top = max(y, lr.top)
-        right = min(x + w, lr.right); bottom = min(y + h, lr.bottom)
+        # WGC 提供的是整屏最新帧，直到 apply 时才按当前截区裁切；
+        # 拖动中帧里的镜头可能仍位于前一两个像素/帧的位置。遮挡区必须留边，
+        # 否则旧帧多出的红边会从当前窗口矩形外侧漏出来。
+        mask_margin = max(0, int(CFG.get("filter_mask_margin", 192)))
+        mask_left = lr.left - mask_margin
+        mask_top = lr.top - mask_margin
+        mask_right = lr.right + mask_margin
+        mask_bottom = lr.bottom + mask_margin
+        left = max(x, mask_left); top = max(y, mask_top)
+        right = min(x + w, mask_right); bottom = min(y + h, mask_bottom)
         if left >= right or top >= bottom:
             return
         raw_view = memoryview(raw)
@@ -1226,23 +1235,43 @@ class AsyncWindowFilter:
                 for sy in range(top - y, bottom - y):
                     start = (sy * w + left - x) * 4
                     raw_view[start:start + len(blank)] = blank
-                lens_w = lr.right - lr.left
-                lens_h = lr.bottom - lr.top
-                snap_left = lr.left - (front.w - lens_w) // 2
-                snap_top = lr.top - (front.h - lens_h) // 2
+                mask_w = mask_right - mask_left
+                mask_h = mask_bottom - mask_top
+                snap_left = mask_left - (front.w - mask_w) // 2
+                snap_top = mask_top - (front.h - mask_h) // 2
                 snap_right = snap_left + front.w
                 snap_bottom = snap_top + front.h
-                fill_left = max(left, snap_left)
-                fill_top = max(top, snap_top)
-                fill_right = min(right, snap_right)
-                fill_bottom = min(bottom, snap_bottom)
-                if fill_left < fill_right and fill_top < fill_bottom:
-                    row_bytes = (fill_right - fill_left) * 4
-                    for sy in range(fill_top, fill_bottom):
-                        si = ((sy - snap_top) * front.w +
-                              fill_left - snap_left) * 4
-                        di = ((sy - y) * w + fill_left - x) * 4
-                        raw_view[di:di + row_bytes] = front.view[si:si + row_bytes]
+                for sy in range(top, bottom):
+                    src_y = clamp(sy - snap_top, 0, front.h - 1)
+                    src_row = src_y * front.w * 4
+                    di = ((sy - y) * w + left - x) * 4
+                    if right <= snap_left:
+                        edge = bytes(front.view[src_row:src_row + 4])
+                        raw_view[di:di + (right - left) * 4] = \
+                            edge * (right - left)
+                    elif left >= snap_right:
+                        edge = bytes(front.view[src_row + (front.w - 1) * 4:
+                                                src_row + front.w * 4])
+                        raw_view[di:di + (right - left) * 4] = \
+                            edge * (right - left)
+                    else:
+                        valid_left = max(left, snap_left)
+                        valid_right = min(right, snap_right)
+                        if valid_left < valid_right:
+                            si = src_row + (valid_left - snap_left) * 4
+                            ti = di + (valid_left - left) * 4
+                            raw_view[ti:ti + (valid_right - valid_left) * 4] = \
+                                front.view[si:si + (valid_right - valid_left) * 4]
+                        if left < valid_left:
+                            edge = bytes(front.view[src_row:src_row + 4])
+                            raw_view[di:di + (valid_left - left) * 4] = \
+                                edge * (valid_left - left)
+                        if valid_right < right:
+                            edge = bytes(front.view[src_row + (front.w - 1) * 4:
+                                                    src_row + front.w * 4])
+                            raw_view[di + (valid_right - left) * 4:
+                                     di + (right - left) * 4] = \
+                                edge * (right - valid_right)
             left = max(left, rect[0]); top = max(top, rect[1])
             right = min(right, rect[2]); bottom = min(bottom, rect[3])
             if left < right and top < bottom:
