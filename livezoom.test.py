@@ -808,6 +808,7 @@ _WORD_MENU_EVENT_IDS = {
     0x8005,  # EVENT_OBJECT_FOCUS
     0x8006,  # EVENT_OBJECT_SELECTION
     0x800A,  # EVENT_OBJECT_STATECHANGE
+    0x800B,  # EVENT_OBJECT_LOCATIONCHANGE
     0x8013,  # EVENT_OBJECT_INVOKED
 }
 _WORD_EVENT_NAMES = {
@@ -3735,7 +3736,12 @@ class TooltipHitThroughGuard:
             self.is_visible() and host and
             self._tooltip_is_above_host(root, host))
         result = None
-        if event in _WORD_MENU_EVENT_IDS and self.is_visible():
+        actionable = event in _WORD_MENU_EVENT_IDS
+        if event == 0x800B:
+            style = user32.GetWindowLongPtrW(hwnd_value, -20) & 0xFFFFFFFF
+            actionable = bool(
+                user32.IsWindowVisible(hwnd_value) and style & 0x8)
+        if actionable and self.is_visible():
             result = self._raise_host_above_peer()
         after_above = bool(
             self.is_visible() and host and
