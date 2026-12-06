@@ -24,6 +24,7 @@ import ctypes.wintypes as wt
 import json
 import math
 import os
+import queue
 import random
 import subprocess
 import sys
@@ -324,64 +325,104 @@ def _close_cursor_log():
             _cursor_log = None
 
 
+class _AsyncFileLog:
+    def __init__(self, path):
+        self.path = path
+        self.started = time.perf_counter()
+        self._queue = queue.Queue(maxsize=4096)
+        self._dropped = 0
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run, name=f"async-log-{os.path.basename(path)}", daemon=True)
+        self._thread.start()
+
+    def write(self, message):
+        if self._closed:
+            return
+        elapsed = time.perf_counter() - self.started
+        line = f"{elapsed:10.6f} tid={threading.get_native_id():5} {message}\n"
+        try:
+            self._queue.put_nowait(line)
+        except queue.Full:
+            self._dropped += 1
+
+    def _run(self):
+        try:
+            with open(self.path, "w", encoding="utf-8") as stream:
+                stopped = False
+                while not stopped:
+                    item = self._queue.get()
+                    if item is None:
+                        break
+                    batch = [item]
+                    while len(batch) < 256:
+                        try:
+                            item = self._queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if item is None:
+                            stopped = True
+                            break
+                        batch.append(item)
+                    stream.writelines(batch)
+                    if self._dropped:
+                        stream.write(f"[async-log] dropped={self._dropped}\n")
+                        self._dropped = 0
+                    stream.flush()
+        except OSError as exc:
+            print(f"[async-log] {self.path}: {exc}", flush=True)
+
+    def close(self):
+        self._closed = True
+        try:
+            self._queue.put(None, timeout=2.0)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=2.0)
+
+
 WORD_SUBMENU_LOG_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "livezoom_word_submenu.log")
 _word_submenu_log = None
 _word_submenu_log_lock = threading.Lock()
-_word_submenu_log_started = time.perf_counter()
-_word_submenu_log_initialized = False
 
 
 def _log_word_submenu(message):
-    global _word_submenu_log, _word_submenu_log_initialized
+    global _word_submenu_log
     with _word_submenu_log_lock:
         if _word_submenu_log is None:
-            mode = "a" if _word_submenu_log_initialized else "w"
-            _word_submenu_log = open(
-                WORD_SUBMENU_LOG_PATH, mode, encoding="utf-8")
-            _word_submenu_log_initialized = True
-        elapsed = time.perf_counter() - _word_submenu_log_started
-        _word_submenu_log.write(
-            f"{elapsed:10.6f} tid={threading.get_native_id():5} {message}\n")
-        _word_submenu_log.flush()
+            _word_submenu_log = _AsyncFileLog(WORD_SUBMENU_LOG_PATH)
+        _word_submenu_log.write(message)
 
 
 def _close_word_submenu_log():
     global _word_submenu_log
     with _word_submenu_log_lock:
-        if _word_submenu_log is not None:
-            _word_submenu_log.close()
-            _word_submenu_log = None
+        logger, _word_submenu_log = _word_submenu_log, None
+    if logger is not None:
+        logger.close()
 
 
 TOOLTIP_LOG_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "livezoom_tooltip.log")
 _tooltip_log = None
 _tooltip_log_lock = threading.Lock()
-_tooltip_log_started = time.perf_counter()
-_tooltip_log_initialized = False
 
 
 def _log_tooltip(message):
-    global _tooltip_log, _tooltip_log_initialized
+    global _tooltip_log
     with _tooltip_log_lock:
         if _tooltip_log is None:
-            mode = "a" if _tooltip_log_initialized else "w"
-            _tooltip_log = open(
-                TOOLTIP_LOG_PATH, mode, encoding="utf-8")
-            _tooltip_log_initialized = True
-        elapsed = time.perf_counter() - _tooltip_log_started
-        _tooltip_log.write(
-            f"{elapsed:10.6f} tid={threading.get_native_id():5} {message}\n")
-        _tooltip_log.flush()
+            _tooltip_log = _AsyncFileLog(TOOLTIP_LOG_PATH)
+        _tooltip_log.write(message)
 
 
 def _close_tooltip_log():
     global _tooltip_log
     with _tooltip_log_lock:
-        if _tooltip_log is not None:
-            _tooltip_log.close()
-            _tooltip_log = None
+        logger, _tooltip_log = _tooltip_log, None
+    if logger is not None:
+        logger.close()
 
 
 # Windows 默认定时器分辨率 15.6ms，会让 time.sleep(21ms) 睡到 30~40ms，拖垮抓帧节拍。
@@ -849,9 +890,8 @@ class _PrintWindowCtx:
 
 def _is_non_rendering_system_overlay(hwnd):
     """TextInputHost 的覆盖窗会对 PrintWindow 返回成功但不绘制，不能拿空黑图覆盖桌面。"""
-    title = (wt.WCHAR * 256)()
-    user32.GetWindowTextW(hwnd, title, len(title))
-    if title.value not in ("Windows 输入体验", "Windows Input Experience"):
+    title = _window_text(hwnd)
+    if title not in ("Windows 输入体验", "Windows Input Experience"):
         return False
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
@@ -875,6 +915,7 @@ def _is_tooltip_window(hwnd):
 
 _OFFICE_PROCESS_NAMES = {"winword.exe", "wps.exe"}
 _OFFICE_PROCESS_CACHE = {}
+_PROCESS_CACHE_TTL_SECONDS = 5.0
 _WORD_MENU_EVENT_IDS = {
     0x8004,  # EVENT_OBJECT_REORDER
     0x8005,  # EVENT_OBJECT_FOCUS
@@ -905,22 +946,39 @@ _WORD_EVENT_NAMES = {
 
 def _process_exe_name(pid):
     pid = int(pid or 0)
-    if pid in _OFFICE_PROCESS_CACHE:
-        return _OFFICE_PROCESS_CACHE[pid]
+    now = time.monotonic()
+    cached = _OFFICE_PROCESS_CACHE.get(pid)
+    if cached is not None and now - cached[0] < _PROCESS_CACHE_TTL_SECONDS:
+        return cached[1]
+    process_name = ""
     proc = kernel32.OpenProcess(0x1000, False, pid)
-    if not proc:
+    if proc:
+        try:
+            name = (wt.WCHAR * 260)()
+            size = wt.DWORD(260)
+            if kernel32.QueryFullProcessImageNameW(
+                    proc, 0, name, ctypes.byref(size)):
+                process_name = name.value.rsplit("\\", 1)[-1].lower()
+        finally:
+            kernel32.CloseHandle(proc)
+    _OFFICE_PROCESS_CACHE[pid] = (now, process_name)
+    if len(_OFFICE_PROCESS_CACHE) > 512:
+        for cached_pid, (cached_at, _) in list(_OFFICE_PROCESS_CACHE.items()):
+            if now - cached_at >= _PROCESS_CACHE_TTL_SECONDS:
+                _OFFICE_PROCESS_CACHE.pop(cached_pid, None)
+        while len(_OFFICE_PROCESS_CACHE) > 512:
+            _OFFICE_PROCESS_CACHE.pop(next(iter(_OFFICE_PROCESS_CACHE)))
+    return process_name
+
+
+def _window_text(hwnd, capacity=256, timeout_ms=50):
+    title = (wt.WCHAR * capacity)()
+    result = ctypes.c_size_t()
+    if not user32.SendMessageTimeoutW(
+            hwnd, 0x000D, capacity, ctypes.addressof(title),
+            0x0002, timeout_ms, ctypes.byref(result)):
         return ""
-    try:
-        name = (wt.WCHAR * 260)()
-        size = wt.DWORD(260)
-        if not kernel32.QueryFullProcessImageNameW(
-                proc, 0, name, ctypes.byref(size)):
-            return ""
-        process_name = name.value.rsplit("\\", 1)[-1].lower()
-        _OFFICE_PROCESS_CACHE[pid] = process_name
-        return process_name
-    finally:
-        kernel32.CloseHandle(proc)
+    return title.value
 
 
 def _window_is_office(hwnd):
@@ -930,16 +988,10 @@ def _window_is_office(hwnd):
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     process_name = _process_exe_name(pid.value)
-    # WinEvent 回调不能同步等待其他工作线程的窗口；进程名可判定时不再读标题。
+    # 窗口标题读取可能跨线程等待；进程名可判定时不再读标题。
     if process_name:
         return process_name in _OFFICE_PROCESS_NAMES
-    title = (wt.WCHAR * 256)()
-    result = ctypes.c_size_t()
-    if not user32.SendMessageTimeoutW(
-            hwnd, 0x000D, len(title), ctypes.addressof(title),
-            0x0002, 50, ctypes.byref(result)):
-        return False
-    title_l = title.value.lower()
+    title_l = _window_text(hwnd).lower()
     return "microsoft word" in title_l or "wps office" in title_l
 
 
@@ -960,14 +1012,13 @@ def _word_window_diag(hwnd):
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
-    title = (wt.WCHAR * 256)()
-    user32.GetWindowTextW(hwnd, title, len(title))
+    title = _window_text(hwnd)
     rect = wt.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     style = user32.GetWindowLongPtrW(hwnd, -20) & 0xFFFFFFFF
     return (
         f"0x{hwnd:X} proc={_process_exe_name(pid.value)!r} pid={pid.value} "
-        f"class={class_name.value!r} title={title.value!r} "
+        f"class={class_name.value!r} title={title!r} "
         f"visible={bool(user32.IsWindowVisible(hwnd))} "
         f"topmost={bool(style & 0x8)} ex=0x{style:08X} "
         f"rect=({rect.left},{rect.top},{rect.right},{rect.bottom})")
@@ -981,8 +1032,7 @@ def _tooltip_window_diag(hwnd):
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
-    title = (wt.WCHAR * 256)()
-    user32.GetWindowTextW(hwnd, title, len(title))
+    title = _window_text(hwnd)
     root = int(user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
     owner = int(user32.GetWindow(hwnd, 4) or 0)
     parent = int(user32.GetParent(hwnd) or 0)
@@ -1003,7 +1053,7 @@ def _tooltip_window_diag(hwnd):
         f"hwnd=0x{hwnd:X} parent=0x{parent:X} root=0x{root:X} "
         f"owner=0x{owner:X} "
         f"proc={_process_exe_name(pid.value)!r} pid={pid.value} "
-        f"class={class_name.value!r} title={title.value!r} "
+        f"class={class_name.value!r} title={title!r} "
         f"visible={bool(user32.IsWindowVisible(hwnd))} "
         f"cloaked={_is_cloaked_window(hwnd)} "
         f"topmost={bool(ex_style & 0x8)} style=0x{window_style:08X} "
@@ -1051,9 +1101,8 @@ def _is_lens_render_window_identity(hwnd):
     user32.GetClassNameW(hwnd, class_name, len(class_name))
     if not class_name.value.startswith("Chrome_WidgetWin_"):
         return False
-    title = (wt.WCHAR * 256)()
-    user32.GetWindowTextW(hwnd, title, len(title))
-    return title.value == "about:blank"
+    title = _window_text(hwnd)
+    return title == "about:blank"
 
 
 def _is_lens_render_window(hwnd, rect, known_hwnds=()):
@@ -3713,7 +3762,7 @@ class TooltipHitThroughGuard:
         self.cursor_guard = cursor_guard
         self.is_visible = is_visible
         self.get_host = get_host
-        self.modified = set()
+        self.modified = {}
         self.fallback_tooltips = set()
         self.fallback_lock = threading.Lock()
         self.tooltip_log_lock = threading.Lock()
@@ -3724,6 +3773,10 @@ class TooltipHitThroughGuard:
         self.helper_inspect_lock = threading.Lock()
         self.office_watch_stop = threading.Event()
         self.office_watch_thread = None
+        self.event_queue = queue.Queue(maxsize=2048)
+        self.event_thread = None
+        self.accept_events = False
+        self.event_dropped = 0
         self.hook = None
         self.office_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3733,6 +3786,34 @@ class TooltipHitThroughGuard:
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
             wt.DWORD, wt.DWORD)(self._on_office_event)
 
+    def _enqueue_event(self, item):
+        if not self.accept_events:
+            return
+        try:
+            self.event_queue.put_nowait(item)
+        except queue.Full:
+            self.event_dropped += 1
+
+    def _event_loop(self):
+        while True:
+            item = self.event_queue.get()
+            if item is None:
+                break
+            if not self.accept_events:
+                continue
+            if self.event_dropped:
+                _log_tooltip(f"EVENT_QUEUE dropped={self.event_dropped}")
+                self.event_dropped = 0
+            try:
+                if item[0] == "tooltip":
+                    self._process_event(*item[1:])
+                elif item[0] == "office":
+                    self._process_office_event(*item[1:])
+                elif item[0] == "pointer":
+                    self._process_office_pointer(*item[1:])
+            except Exception:
+                traceback.print_exc()
+
     def _log_tooltip_event(self, key, message, min_interval=0.0):
         now = time.perf_counter()
         with self.tooltip_log_lock:
@@ -3740,7 +3821,7 @@ class TooltipHitThroughGuard:
             if min_interval and now - last < min_interval:
                 self.tooltip_log_suppressed[key] = (
                     self.tooltip_log_suppressed.get(key, 0) + 1)
-                return
+                return None
             suppressed = self.tooltip_log_suppressed.pop(key, 0)
             self.tooltip_log_last[key] = now
             if len(self.tooltip_log_last) > 512:
@@ -3749,8 +3830,12 @@ class TooltipHitThroughGuard:
                 for stale_key in stale:
                     self.tooltip_log_last.pop(stale_key, None)
                     self.tooltip_log_suppressed.pop(stale_key, None)
+        if callable(message):
+            message = message()
         suffix = f" suppressed={suppressed}" if suppressed else ""
-        _log_tooltip(f"{message}{suffix}")
+        message = f"{message}{suffix}"
+        _log_tooltip(message)
+        return message
 
     def _remember_fallback(self, hwnd):
         hwnd = int(hwnd or 0)
@@ -3819,9 +3904,7 @@ class TooltipHitThroughGuard:
             return value.value
 
         def window_title(hwnd):
-            value = (wt.WCHAR * 256)()
-            user32.GetWindowTextW(hwnd, value, len(value))
-            return value.value
+            return _window_text(hwnd)
 
         def relevant(hwnd, rect):
             class_l = window_class(hwnd).lower()
@@ -3974,15 +4057,45 @@ class TooltipHitThroughGuard:
             _window_is_office(target) or _window_is_office(target_root) or
             _window_is_office(foreground_root))
 
+    def _office_candidate_above_host(self):
+        host = int(self.get_host() or 0)
+        if not host:
+            return False
+        host_rect = wt.RECT()
+        if not user32.GetWindowRect(host, ctypes.byref(host_rect)):
+            return False
+        current = user32.GetWindow(host, GW_HWNDPREV)
+        for _ in range(self.FALLBACK_Z_LIMIT):
+            if not current:
+                return False
+            rect = wt.RECT()
+            if (user32.IsWindowVisible(current) and
+                    user32.GetWindowRect(current, ctypes.byref(rect)) and
+                    not (rect.right <= host_rect.left or rect.left >= host_rect.right or
+                         rect.bottom <= host_rect.top or rect.top >= host_rect.bottom) and
+                    _tooltip_event_candidate(current)):
+                return True
+            current = user32.GetWindow(current, GW_HWNDPREV)
+        return False
+
+    def _raise_office_candidate_if_needed(self):
+        if (self._office_context_active() and
+                self._office_candidate_above_host()):
+            return self._raise_host_above_peer()
+        return False
+
     def _office_watch_loop(self):
         while not self.office_watch_stop.is_set():
-            if self._office_context_active():
+            active = self._office_context_active()
+            if active and self._office_candidate_above_host():
                 self._raise_host_above_peer()
-                self.office_watch_stop.wait(OFFICE_WATCH_INTERVAL_SECONDS)
-            else:
-                self.office_watch_stop.wait(0.05)
+            self.office_watch_stop.wait(
+                OFFICE_WATCH_INTERVAL_SECONDS if active else 0.05)
 
     def raise_for_office_pointer(self, pointer_event=0):
+        self._enqueue_event(("pointer", pointer_event))
+
+    def _process_office_pointer(self, pointer_event=0):
         if not self.is_visible():
             return False
         target_info = _cursor_target_info()
@@ -3994,15 +4107,15 @@ class TooltipHitThroughGuard:
         started = time.perf_counter()
         result = self._raise_host_above_peer()
         event_name = _POINTER_EVENT_NAMES.get(pointer_event, hex(pointer_event))
-        message = (
-            f"POINTER {event_name} result={result} pos=({point.x},{point.y}) "
-            f"target={_tooltip_window_diag(target)} "
-            f"root={_tooltip_window_diag(root)} "
-            f"lens={_tooltip_window_diag(self.get_host())} "
-            f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
-        self._log_tooltip_event(
-            ("pointer", pointer_event, target, root, result), message)
-        if _window_is_word(target) or _window_is_word(root):
+        message = self._log_tooltip_event(
+            ("pointer", pointer_event, target, root, result),
+            lambda: (
+                f"POINTER {event_name} result={result} pos=({point.x},{point.y}) "
+                f"target={_tooltip_window_diag(target)} "
+                f"root={_tooltip_window_diag(root)} "
+                f"lens={_tooltip_window_diag(self.get_host())} "
+                f"callback_us={(time.perf_counter() - started) * 1e6:.1f}"))
+        if message is not None and (_window_is_word(target) or _window_is_word(root)):
             _log_word_submenu(message.replace("POINTER ", "CLICK ", 1))
         return result
 
@@ -4021,11 +4134,13 @@ class TooltipHitThroughGuard:
             return
         if not ex_style & WS_EX_LAYERED:
             return
-        self.modified.add(hwnd)
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        self.modified[hwnd] = pid.value
         try:
             _write_window_long(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TRANSPARENT)
         except _NATIVE_ERRORS as exc:
-            self.modified.discard(hwnd)
+            self.modified.pop(hwnd, None)
             _log_cursor(f"tooltip 穿透失败 hwnd=0x{int(hwnd or 0):X}: {exc}")
             return
         actual = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
@@ -4037,7 +4152,14 @@ class TooltipHitThroughGuard:
             f"window={_tooltip_window_diag(hwnd)}")
 
     def _restore_one(self, hwnd):
-        if hwnd not in self.modified:
+        registered = self.modified.get(hwnd)
+        if registered is None:
+            return
+        owner_pid = registered
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value != owner_pid:
+            self.modified.pop(hwnd, None)
             return
         ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
         if ex_style & WS_EX_TRANSPARENT:
@@ -4048,10 +4170,13 @@ class TooltipHitThroughGuard:
         _log_tooltip(
             f"RESTORE hwnd=0x{int(hwnd or 0):X} "
             f"window={_tooltip_window_diag(hwnd)}")
-        self.modified.discard(hwnd)
+        self.modified.pop(hwnd, None)
 
     def _on_office_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
-        hwnd_value = int(hwnd or 0)
+        self._enqueue_event((
+            "office", event, int(hwnd or 0), int(_object or 0), int(_child or 0)))
+
+    def _process_office_event(self, event, hwnd_value, _object, _child):
         root = int(user32.GetAncestor(hwnd_value, GA_ROOT) or hwnd_value)
         is_word = _window_is_word(hwnd_value) or _window_is_word(root)
         if not (_window_is_office(hwnd_value) or _window_is_office(root)):
@@ -4085,33 +4210,34 @@ class TooltipHitThroughGuard:
         after_above = bool(
             self.is_visible() and host and
             self._tooltip_is_above_host(root, host))
-        message = (
-            f"EVENT {_WORD_EVENT_NAMES.get(event, hex(event))} "
-            f"object={int(_object or 0)} child={int(_child or 0)} "
-            f"hwnd={_word_window_diag(hwnd_value)} root={_word_window_diag(root)} "
-            f"cursor=({point.x},{point.y}) "
-            f"target={_word_window_diag(cursor_target)} "
-            f"cursor_root={_word_window_diag(cursor_root)} "
-            f"lens={_word_window_diag(host)} "
-            f"before_above={before_above} result={result} attempts={attempts} "
-            f"after_above={after_above} "
-            f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
-        self._log_tooltip_event(
+        message = self._log_tooltip_event(
             ("office", event, hwnd_value, root, before_above,
              after_above, result, attempts),
-            message,
+            lambda: (
+                f"EVENT {_WORD_EVENT_NAMES.get(event, hex(event))} "
+                f"object={int(_object or 0)} child={int(_child or 0)} "
+                f"hwnd={_word_window_diag(hwnd_value)} root={_word_window_diag(root)} "
+                f"cursor=({point.x},{point.y}) "
+                f"target={_word_window_diag(cursor_target)} "
+                f"cursor_root={_word_window_diag(cursor_root)} "
+                f"lens={_word_window_diag(host)} "
+                f"before_above={before_above} result={result} attempts={attempts} "
+                f"after_above={after_above} "
+                f"callback_us={(time.perf_counter() - started) * 1e6:.1f}"),
             min_interval=0.05)
-        if is_word:
+        if is_word and message is not None:
             _log_word_submenu(message)
 
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
+        self._enqueue_event(("tooltip", event, int(hwnd or 0)))
+
+    def _process_event(self, event, hwnd_value):
         if event == 0x8001:  # DESTROY：只清理登记，不访问已销毁窗口样式。
-            self._forget_fallback(hwnd)
-            self.modified.discard(hwnd)
+            self._forget_fallback(hwnd_value)
+            self.modified.pop(hwnd_value, None)
             return
-        if not _tooltip_event_candidate(hwnd):
+        if not _tooltip_event_candidate(hwnd_value):
             return
-        hwnd_value = int(hwnd or 0)
         recognized = _is_tooltip_window(hwnd_value)
         host = int(self.get_host() or 0)
         overlap = bool(
@@ -4144,11 +4270,12 @@ class TooltipHitThroughGuard:
         self._log_tooltip_event(
             ("tooltip", event, hwnd_value, recognized, overlap,
              above_before, above_after, action),
-            f"TOOLTIP {event_name} recognized={recognized} "
-            f"overlap={overlap} above_before={above_before} "
-            f"action={action} above_after={above_after} "
-            f"window={_tooltip_window_diag(hwnd_value)} "
-            f"lens={_tooltip_window_diag(host)}")
+            lambda: (
+                f"TOOLTIP {event_name} recognized={recognized} "
+                f"overlap={overlap} above_before={above_before} "
+                f"action={action} above_after={above_after} "
+                f"window={_tooltip_window_diag(hwnd_value)} "
+                f"lens={_tooltip_window_diag(host)}"))
 
     def fallback_raise_if_needed(self):
         """300ms 低频兜底：仅当已记录的 tooltip 仍实际压在镜头之上才调用。"""
@@ -4174,30 +4301,22 @@ class TooltipHitThroughGuard:
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
             self._log_tooltip_event(
                 ("fallback", tooltip, result),
-                f"FALLBACK result={result} "
-                f"window={_tooltip_window_diag(tooltip)} "
-                f"lens={_tooltip_window_diag(host)}")
+                lambda: (
+                    f"FALLBACK result={result} "
+                    f"window={_tooltip_window_diag(tooltip)} "
+                    f"lens={_tooltip_window_diag(host)}"))
             return result
         return False
 
     def safety_raise_for_office(self):
-        """300ms 安全保底：Office/WPS 前台时确保镜头仍盖住原生 tooltip。"""
-        if not self.is_visible():
-            return False
-        point = wt.POINT()
-        if not user32.GetCursorPos(ctypes.byref(point)):
-            return False
-        target = int(user32.WindowFromPoint(point) or 0)
-        target_root = int(user32.GetAncestor(target, GA_ROOT) or target)
-        foreground = int(user32.GetForegroundWindow() or 0)
-        foreground_root = int(
-            user32.GetAncestor(foreground, GA_ROOT) or foreground)
-        if not (_window_is_office(target) or _window_is_office(target_root) or
-                _window_is_office(foreground_root)):
-            return False
-        return self._raise_host_above_peer()
+        """300ms 安全保底：仅处理仍与镜头重叠且位于镜头上方的候选窗口。"""
+        return self._raise_office_candidate_if_needed()
 
     def install(self):
+        self.accept_events = True
+        self.event_thread = threading.Thread(
+            target=self._event_loop, name="tooltip-event-worker", daemon=True)
+        self.event_thread.start()
         self.office_watch_thread = threading.Thread(
             target=self._office_watch_loop,
             name="office-event-watch", daemon=True)
@@ -4206,7 +4325,7 @@ class TooltipHitThroughGuard:
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
         self.office_hook = user32.SetWinEventHook(
             0x8004, 0x8013, None,
-            ctypes.cast(self.office_callback, ctypes.c_void_p), 0, 0, 0)
+            ctypes.cast(self.office_callback, ctypes.c_void_p), 0, 0, 0x0002)
         if not self.hook:
             print("[tooltip] WinEventHook 安装失败，保留其余功能", flush=True)
         if not self.office_hook:
@@ -4214,6 +4333,20 @@ class TooltipHitThroughGuard:
         return bool(self.hook and self.office_hook)
 
     def close(self):
+        self.accept_events = False
+        if self.hook:
+            user32.UnhookWinEvent(self.hook)
+            self.hook = None
+        if self.office_hook:
+            user32.UnhookWinEvent(self.office_hook)
+            self.office_hook = None
+        if self.event_thread is not None:
+            try:
+                self.event_queue.put(None, timeout=2.0)
+            except queue.Full:
+                pass
+            self.event_thread.join(timeout=2.0)
+            self.event_thread = None
         self.office_watch_stop.set()
         if self.office_watch_thread is not None:
             self.office_watch_thread.join(timeout=0.5)
@@ -4224,12 +4357,6 @@ class TooltipHitThroughGuard:
             self.fallback_tooltips.clear()
         self.helper_window_state.clear()
         self.helper_z_state = None
-        if self.hook:
-            user32.UnhookWinEvent(self.hook)
-            self.hook = None
-        if self.office_hook:
-            user32.UnhookWinEvent(self.office_hook)
-            self.office_hook = None
 
 
 # ------------------------- WGC 共用的 D3D11 类型 -------------------------
