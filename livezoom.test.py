@@ -621,6 +621,7 @@ class TrayIcon:
         self.on_click = on_click
         self.on_command = on_command
         self.on_build_menu = on_build_menu   # 可选：右键建菜单时追加自定义项
+        self._commands = deque()
         TrayIcon._wp = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT,
                                           wt.WPARAM, wt.LPARAM)(self._wndproc)
         inst = kernel32.GetModuleHandleW(None)
@@ -630,9 +631,10 @@ class TrayIcon:
         cls.lpszClassName = "livezoom_tray_v1"
         if not user32.RegisterClassW(ctypes.byref(cls)):
             raise ctypes.WinError(descr="RegisterClassW 失败")
-        # HWND_MESSAGE(-3)：只收消息，不显示窗口
-        self.hwnd = user32.CreateWindowExW(0, "livezoom_tray_v1", "", 0,
-                                             0, 0, 0, 0, wt.HWND(-3), None, inst, None)
+        # 隐藏工具窗口：弹出菜单时临时显示，确保菜单能取得前台鼠标跟踪。
+        self.hwnd = user32.CreateWindowExW(
+            0x00000080, "livezoom_tray_v1", "", 0x80000000,
+            -32000, -32000, 1, 1, None, None, inst, None)
         if not self.hwnd:
             raise ctypes.WinError(descr="CreateWindowExW 失败")
         self.icon = user32.LoadIconW(None, wt.LPCWSTR(0x7F00))   # IDI_APPLICATION=0x7F00（0x7F02 是问号）
@@ -671,21 +673,29 @@ class TrayIcon:
                     self.on_build_menu(menu)
                 user32.AppendMenuW(menu, 0x0800, 0, None)            # MF_SEPARATOR
                 user32.AppendMenuW(menu, 0x0000, ID_TRAY_EXIT, "退出")
+                user32.ShowWindow(hwnd, 5)  # SW_SHOW
                 user32.SetForegroundWindow(hwnd)
                 try:
                     cmd = user32.TrackPopupMenu(
-                        menu, 0x0128,  # RETURNCMD|RIGHTALIGN|BOTTOMALIGN
+                        menu, 0x01AA,  # RETURNCMD|NONOTIFY|RIGHTBUTTON|RIGHTALIGN|BOTTOMALIGN
                         pt.x, pt.y, 0, hwnd, None)
                     user32.PostMessageW(hwnd, 0x0000, 0, 0)  # WM_NULL：让菜单正确消失
                 finally:
+                    user32.ShowWindow(hwnd, 0)  # SW_HIDE
                     user32.DestroyMenu(menu)
                 if cmd:
-                    try:
-                        self.on_command(cmd)
-                    except BaseException:
-                        print(f"[tray] 菜单命令 {cmd} 异常", flush=True)
-                        traceback.print_exc()
+                    self._commands.append(cmd)
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def dispatch_commands(self):
+        # 不在 Win32 窗口回调内调用 view.dispatch，避免原生消息循环重入卡死。
+        while self._commands:
+            cmd = self._commands.popleft()
+            try:
+                self.on_command(cmd)
+            except BaseException:
+                print(f"[tray] 菜单命令 {cmd} 异常", flush=True)
+                traceback.print_exc()
 
     def close(self):
         if not self.hwnd:
@@ -919,10 +929,16 @@ def _window_is_office(hwnd):
         return False
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    if _process_exe_name(pid.value) in _OFFICE_PROCESS_NAMES:
-        return True
+    process_name = _process_exe_name(pid.value)
+    # WinEvent 回调不能同步等待其他工作线程的窗口；进程名可判定时不再读标题。
+    if process_name:
+        return process_name in _OFFICE_PROCESS_NAMES
     title = (wt.WCHAR * 256)()
-    user32.GetWindowTextW(hwnd, title, len(title))
+    result = ctypes.c_size_t()
+    if not user32.SendMessageTimeoutW(
+            hwnd, 0x000D, len(title), ctypes.addressof(title),
+            0x0002, 50, ctypes.byref(result)):
+        return False
     title_l = title.value.lower()
     return "microsoft word" in title_l or "wps office" in title_l
 
@@ -6461,6 +6477,8 @@ def main():
                         on_hotkey(False)
                 user32.TranslateMessage(ctypes.byref(msg))  # 托盘窗口消息需要分发
                 user32.DispatchMessageW(ctypes.byref(msg))
+                if tray:
+                    tray.dispatch_commands()
         finally:
             tooltip_guard_ref["guard"] = None
             tooltip_guard.close()
