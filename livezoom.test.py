@@ -3736,8 +3736,8 @@ class TooltipHitThroughGuard:
             self.is_visible() and host and
             self._tooltip_is_above_host(root, host))
         result = None
-        actionable = event in _WORD_MENU_EVENT_IDS
-        if event == 0x800B:
+        actionable = before_above or event in _WORD_MENU_EVENT_IDS
+        if event == 0x800B and not before_above:
             style = user32.GetWindowLongPtrW(hwnd_value, -20) & 0xFFFFFFFF
             actionable = bool(
                 user32.IsWindowVisible(hwnd_value) and style & 0x8)
