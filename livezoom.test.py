@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.49"
+__version__ = "0.34.50"
 
 import base64
 import ctypes
@@ -25,6 +25,7 @@ import json
 import math
 import os
 import random
+import struct
 import subprocess
 import sys
 import threading
@@ -94,6 +95,10 @@ user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
 user32.PrintWindow.restype = wt.BOOL
 user32.EnumWindows.argtypes = [ctypes.c_void_p, wt.LPARAM]
 user32.EnumWindows.restype = wt.BOOL
+user32.EnumChildWindows.argtypes = [wt.HWND, ctypes.c_void_p, wt.LPARAM]
+user32.EnumChildWindows.restype = wt.BOOL
+user32.GetParent.argtypes = [wt.HWND]
+user32.GetParent.restype = wt.HWND
 user32.IsIconic.argtypes = [wt.HWND]
 user32.IsIconic.restype = wt.BOOL
 user32.PaintDesktop.argtypes = [wt.HDC]
@@ -133,6 +138,10 @@ gdi32.CreateRectRgn.restype = wt.HANDLE
 gdi32.SetViewportOrgEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
 gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT,
                             ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+gdi32.BitBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int,
+                         ctypes.c_int, ctypes.c_int, wt.HDC,
+                         ctypes.c_int, ctypes.c_int, wt.DWORD]
+gdi32.BitBlt.restype = wt.BOOL
 gdi32.GetObjectW.argtypes = [wt.HGDIOBJ, ctypes.c_int, ctypes.c_void_p]
 gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
 gdi32.DeleteDC.argtypes = [wt.HDC]
@@ -811,6 +820,53 @@ class _PrintWindowCtx:
         gdi32.DeleteDC(self.mem)
 
 
+HELPER_SNAPSHOT_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "livezoom_helper_snapshots")
+_helper_snapshot_seq = 0
+
+
+def _capture_helper_snapshot(left, top, right, bottom):
+    """保存镜头周边真实桌面画面，用于区分 HWND 状态与实际可见 tip。"""
+    global _helper_snapshot_seq
+    virtual_left = user32.GetSystemMetrics(76)
+    virtual_top = user32.GetSystemMetrics(77)
+    virtual_right = virtual_left + user32.GetSystemMetrics(78)
+    virtual_bottom = virtual_top + user32.GetSystemMetrics(79)
+    left = max(virtual_left, int(left))
+    top = max(virtual_top, int(top))
+    right = min(virtual_right, int(right))
+    bottom = min(virtual_bottom, int(bottom))
+    w, h = right - left, bottom - top
+    if w <= 0 or h <= 0:
+        return None
+    screen = user32.GetDC(None)
+    ctx = _PrintWindowCtx(screen)
+    try:
+        if not ctx.ensure(w, h):
+            return None
+        if not gdi32.BitBlt(
+                ctx.mem, 0, 0, w, h, screen, left, top, 0x40CC0020):
+            return None
+        pixels = ctx.read()
+        os.makedirs(HELPER_SNAPSHOT_DIR, exist_ok=True)
+        _helper_snapshot_seq += 1
+        path = os.path.join(
+            HELPER_SNAPSHOT_DIR,
+            f"helper_{time.strftime('%H%M%S')}_{_helper_snapshot_seq:04d}.bmp")
+        row_bytes = w * 4
+        with open(path, "wb") as stream:
+            stream.write(struct.pack(
+                "<2sIHHI", b"BM", 54 + row_bytes * h, 0, 0, 54))
+            stream.write(struct.pack(
+                "<IiiHHIIiiII", 40, w, -h, 1, 32, 0,
+                row_bytes * h, 0, 0, 0, 0))
+            stream.write(pixels.view)
+        return path
+    finally:
+        ctx.close()
+        user32.ReleaseDC(None, screen)
+
+
 def _is_non_rendering_system_overlay(hwnd):
     """TextInputHost 的覆盖窗会对 PrintWindow 返回成功但不绘制，不能拿空黑图覆盖桌面。"""
     title = (wt.WCHAR * 256)()
@@ -945,15 +1001,20 @@ def _tooltip_window_diag(hwnd):
     user32.GetWindowTextW(hwnd, title, len(title))
     root = int(user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
     owner = int(user32.GetWindow(hwnd, 4) or 0)
+    parent = int(user32.GetParent(hwnd) or 0)
     rect = wt.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
-    style = user32.GetWindowLongPtrW(hwnd, -20) & 0xFFFFFFFF
+    window_style = user32.GetWindowLongPtrW(hwnd, -16) & 0xFFFFFFFF
+    ex_style = user32.GetWindowLongPtrW(hwnd, -20) & 0xFFFFFFFF
     return (
-        f"hwnd=0x{hwnd:X} root=0x{root:X} owner=0x{owner:X} "
+        f"hwnd=0x{hwnd:X} parent=0x{parent:X} root=0x{root:X} "
+        f"owner=0x{owner:X} "
         f"proc={_process_exe_name(pid.value)!r} pid={pid.value} "
         f"class={class_name.value!r} title={title.value!r} "
         f"visible={bool(user32.IsWindowVisible(hwnd))} "
-        f"topmost={bool(style & 0x8)} ex=0x{style:08X} "
+        f"cloaked={_is_cloaked_window(hwnd)} "
+        f"topmost={bool(ex_style & 0x8)} style=0x{window_style:08X} "
+        f"ex=0x{ex_style:08X} "
         f"rect=({rect.left},{rect.top},{rect.right},{rect.bottom})")
 
 
@@ -3694,6 +3755,10 @@ class TooltipHitThroughGuard:
         self.tooltip_log_suppressed = {}
         self.capture_overlay_lock = threading.Lock()
         self.capture_overlays = set()
+        self.helper_window_state = {}
+        self.helper_z_state = None
+        self.helper_snapshot_last = 0.0
+        self.helper_snapshot_count = 0
         self.hook = None
         self.office_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3787,6 +3852,178 @@ class TooltipHitThroughGuard:
                 return True
             current = user32.GetWindow(current, GW_HWNDPREV)
         return False
+
+    def inspect_office_helpers(self):
+        """低噪声记录 Office 顶层/子窗口状态变化，定位轻量 helper tip。"""
+        host = int(self.get_host() or 0)
+        if not host or not self.is_visible():
+            return
+        point = wt.POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            return
+        target = int(user32.WindowFromPoint(point) or 0)
+        foreground = int(user32.GetForegroundWindow() or 0)
+        foreground_root = int(
+            user32.GetAncestor(foreground, GA_ROOT) or foreground)
+        if not (_window_is_office(target) or
+                _window_is_office(foreground_root)):
+            if self.helper_window_state:
+                self._log_tooltip("HELPER_SCOPE exit")
+                self.helper_window_state.clear()
+                self.helper_z_state = None
+            return
+        host_rect = wt.RECT()
+        if not user32.GetWindowRect(host, ctypes.byref(host_rect)):
+            return
+
+        def window_class(hwnd):
+            value = (wt.WCHAR * 256)()
+            user32.GetClassNameW(hwnd, value, len(value))
+            return value.value
+
+        def window_title(hwnd):
+            value = (wt.WCHAR * 256)()
+            user32.GetWindowTextW(hwnd, value, len(value))
+            return value.value
+
+        def relevant(hwnd, rect):
+            class_l = window_class(hwnd).lower()
+            title_l = window_title(hwnd).lower()
+            hinted = any(hint in class_l or hint in title_l for hint in (
+                "tooltip", "tool tip", "toolsavebits", "qtiplabel",
+                "livepreview", "helper", "popup", "drop", "shadow",
+                "net ui", "mso", "_ww"))
+            overlaps = not (
+                rect.right <= host_rect.left or
+                rect.left >= host_rect.right or
+                rect.bottom <= host_rect.top or
+                rect.top >= host_rect.bottom)
+            contains_cursor = (
+                rect.left <= point.x < rect.right and
+                rect.top <= point.y < rect.bottom)
+            return hinted or overlaps or contains_cursor
+
+        candidates = {}
+
+        def add_candidate(hwnd):
+            hwnd = int(hwnd or 0)
+            if not hwnd or hwnd == host:
+                return
+            rect = wt.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return
+            if not relevant(hwnd, rect):
+                return
+            candidates[hwnd] = rect
+
+        add_candidate(target)
+        add_candidate(foreground)
+        add_candidate(foreground_root)
+        callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def collect_top(hwnd, _):
+            if _window_is_office(hwnd):
+                add_candidate(hwnd)
+            return True
+
+        top_cb = callback_type(collect_top)
+        user32.EnumWindows(top_cb, 0)
+
+        roots = {int(user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
+                 for hwnd in candidates}
+        roots.add(foreground_root)
+        for root in tuple(roots):
+            if not _window_is_office(root):
+                continue
+            add_candidate(root)
+
+            def collect_child(hwnd, _):
+                add_candidate(hwnd)
+                return True
+
+            child_cb = callback_type(collect_child)
+            user32.EnumChildWindows(root, child_cb, 0)
+
+        cursor_chain = []
+        current = target
+        for _ in range(12):
+            if not current:
+                break
+            cursor_chain.append(
+                f"0x{int(current):X}:{window_class(current)!r}")
+            parent = int(user32.GetParent(current) or 0)
+            if parent == current:
+                break
+            current = parent
+
+        seen = set()
+        changed_helpers = []
+        for hwnd, rect in candidates.items():
+            seen.add(hwnd)
+            style = user32.GetWindowLongPtrW(hwnd, -16) & 0xFFFFFFFF
+            ex_style = user32.GetWindowLongPtrW(hwnd, -20) & 0xFFFFFFFF
+            visible = bool(user32.IsWindowVisible(hwnd))
+            cloaked = _is_cloaked_window(hwnd)
+            signature = (
+                visible, cloaked, style, ex_style,
+                rect.left, rect.top, rect.right, rect.bottom,
+                int(user32.GetParent(hwnd) or 0))
+            if self.helper_window_state.get(hwnd) == signature:
+                continue
+            self.helper_window_state[hwnd] = signature
+            overlap = not (
+                rect.right <= host_rect.left or
+                rect.left >= host_rect.right or
+                rect.bottom <= host_rect.top or
+                rect.top >= host_rect.bottom)
+            above = self._tooltip_is_above_host(hwnd, host)
+            contains_cursor = (
+                rect.left <= point.x < rect.right and
+                rect.top <= point.y < rect.bottom)
+            with self.capture_overlay_lock:
+                capture_excluded = hwnd in self.capture_overlays
+            if above or contains_cursor:
+                changed_helpers.append(hwnd)
+            self._log_tooltip(
+                f"HELPER_WINDOW capture_excluded={capture_excluded} "
+                f"overlap={overlap} above_lens={above} "
+                f"cursor_inside={contains_cursor} "
+                f"cursor_chain={' > '.join(cursor_chain)} "
+                f"window={_tooltip_window_diag(hwnd)}")
+        for hwnd in tuple(self.helper_window_state):
+            if hwnd not in seen and not user32.IsWindow(hwnd):
+                self.helper_window_state.pop(hwnd, None)
+
+        z_windows = []
+        current = int(user32.GetWindow(host, GW_HWNDPREV) or 0)
+        for index in range(16):
+            if not current:
+                break
+            z_windows.append(f"{index}:{_tooltip_window_diag(current)}")
+            current = int(user32.GetWindow(current, GW_HWNDPREV) or 0)
+        z_signature = tuple(z_windows)
+        z_changed = z_signature != self.helper_z_state
+        if z_signature != self.helper_z_state:
+            self.helper_z_state = z_signature
+            self._log_tooltip(
+                f"HELPER_Z_ABOVE cursor=({point.x},{point.y}) "
+                f"target=0x{target:X} foreground=0x{foreground:X} "
+                f"windows={' > '.join(z_windows) if z_windows else 'none'}")
+        now = time.perf_counter()
+        if ((changed_helpers or z_changed) and
+                now - self.helper_snapshot_last >= 0.5 and
+                self.helper_snapshot_count < 200):
+            self.helper_snapshot_last = now
+            path = _capture_helper_snapshot(
+                host_rect.left - 240, host_rect.top - 240,
+                host_rect.right + 240, host_rect.bottom + 240)
+            if path:
+                self.helper_snapshot_count += 1
+                changed_text = ",".join(
+                    f"0x{hwnd:X}" for hwnd in changed_helpers[:8]) or "z-only"
+                self._log_tooltip(
+                    f"HELPER_SNAPSHOT path={path!r} "
+                    f"changed={changed_text} z_changed={z_changed}")
 
     def _raise_host_above_peer(self):
         """镜头已是 TOPMOST 时放到同组第一，解决 Office 菜单抢顶。"""
@@ -4064,6 +4301,9 @@ class TooltipHitThroughGuard:
             self.fallback_tooltips.clear()
         with self.capture_overlay_lock:
             self.capture_overlays.clear()
+        self.helper_window_state.clear()
+        self.helper_z_state = None
+        self.helper_snapshot_last = 0.0
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
@@ -5710,6 +5950,7 @@ def main():
         f"office_processes={sorted(_OFFICE_PROCESS_NAMES)}")
     print(f"[word-menu-log] {WORD_SUBMENU_LOG_PATH}", flush=True)
     print(f"[tooltip-log] {TOOLTIP_LOG_PATH}", flush=True)
+    print(f"[helper-snapshots] {HELPER_SNAPSHOT_DIR}", flush=True)
 
     cursor_ctx = CursorCtx()               # 唯一光标合成点，定时刷新动画图像
     wgc = WGCapture()                      # 全帧纯桌面；真实光标仅由 CursorCtx 合成
@@ -6133,6 +6374,7 @@ def main():
                 guard = tooltip_guard_ref["guard"]
                 if guard is not None:
                     guard.fallback_raise_if_needed()
+                    guard.inspect_office_helpers()
             except Exception:
                 traceback.print_exc()
             time.sleep(0.3)
