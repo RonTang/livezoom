@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.37"
+__version__ = "0.34.42"
 
 import base64
 import ctypes
@@ -364,12 +364,12 @@ from pyminiwebview_helpers import call_js
 
 # ------------------------- 配置 -------------------------
 DMIN = 150                     # 可见区域最小宽度/直径（物理像素）
-DMAX = 600                     # 窗口物理尺寸（固定不变）；可见区域尺寸由 CFG["diameter"] 经 CSS 缩放
+DMAX = 800                     # 窗口物理尺寸（固定不变）；可见区域尺寸由 CFG["diameter"] 经 CSS 缩放
 
 CFG = {
-    "diameter": 300,            # 圆形直径或矩形宽度（物理像素）：150~600，经 transform 缩放实现
-    "rect_height": None,         # 矩形高度；None=按宽度使用默认 16:9，右键拖动后保存独立高度
-    "shape": "circle",          # circle=圆形 | rectangle=矩形（默认 16:9，可独立调整宽高）
+    "diameter": 800,            # 圆形直径或矩形宽度（物理像素）：150~800，经 transform 缩放实现
+    "rect_height": 800,          # 默认方形可见区域；右键拖动后保存独立高度
+    "shape": "rectangle",       # 默认方形；托盘可切换 circle
     "zoom": 2.0,                # 放大倍数
     "border_width": 3,          # 0 = 无边框
     "border_color": "#FF3B30",  # 边框颜色
@@ -380,7 +380,7 @@ CFG = {
                             # auto=先探测 10 帧锁定，之后每 900 帧重探（内容类型可能变）
     "perf_log": True,           # 每 300 帧打印各阶段耗时，实机调优用
     "filter_fps": 30,           # 镜头下方窗口的后台重绘帧率；前台鼠标抓帧不等待重绘
-    "exclude_from_capture": True,  # True=对一切采集器隐身（EV/OBS 也拍不到放大镜）；
+    "exclude_from_capture": False, # 默认录屏可见；
                                 # False=保持 WDA_NONE，重叠区用 PrintWindow 实时重建镜头下方内容
     "capture_border": False,      # WGC 采集时屏幕四周的黄色提示边框；托盘可切换
     "low_interval": 0.2,        # 低频抓帧间隔（秒）：鼠标静止且无变化时每这么久抓一帧
@@ -405,6 +405,13 @@ _DRAG_KEY_ALIASES = {           # LL 钩子通常报告左右键，而非通用�
     0x11: {0x11, 0xA2, 0xA3},  # Ctrl / LControl / RControl
     0x12: {0x12, 0xA4, 0xA5},  # Alt / LMenu / RMenu
 }
+
+
+def _drag_modifier_held():
+    return any(bool(user32.GetAsyncKeyState(vk) & 0x8000)
+               for vk in _DRAG_KEY_ALIASES.get(DRAG_VK, {DRAG_VK}))
+
+
 HOTKEY_TOGGLE = 1               # Ctrl+Alt+H  显示 / 隐藏（非 PPT 全屏状态下）
 HOTKEY_WAKE   = 2               # Ctrl+Alt+M  PPT 全屏期间临时唤醒
 PPT_PROCESSES = {"powerpnt.exe", "wpp.exe"}   # PPT / WPS 演示
@@ -776,7 +783,7 @@ def _tooltip_overlaps_window(hwnd):
 
 
 def _is_lens_render_window(hwnd, rect):
-    """pyminiwebview 的顶层 WebView 与宿主同矩形，但不是 get_host() 返回的 HWND。"""
+    """pyminiwebview 顶层 WebView 与宿主同矩形，但不是 get_host() 返回的 HWND。"""
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
     if not class_name.value.startswith("Chrome_WidgetWin_"):
@@ -786,8 +793,27 @@ def _is_lens_render_window(hwnd, rect):
     if title.value != "about:blank":
         return False
     window_rect = wt.RECT()
-    return bool(user32.GetWindowRect(hwnd, ctypes.byref(window_rect)) and
-                (window_rect.left, window_rect.top, window_rect.right, window_rect.bottom) == rect)
+    if not user32.GetWindowRect(hwnd, ctypes.byref(window_rect)):
+        return False
+    # 拖动时宿主先移动，WebView 顶层窗口可能沿 X 方向晚几像素同步。
+    # 完全相等判定会在这几毫秒漏掉渲染窗口，把红色边框重新采进镜头。
+    tolerance = 8
+    if hasattr(rect, "left"):
+        host_left, host_top = rect.left, rect.top
+        host_right, host_bottom = rect.right, rect.bottom
+    else:
+        host_left, host_top, host_right, host_bottom = rect
+    host_width = host_right - host_left
+    host_height = host_bottom - host_top
+    window_width = window_rect.right - window_rect.left
+    window_height = window_rect.bottom - window_rect.top
+    return (
+        abs(window_width - host_width) <= tolerance and
+        abs(window_height - host_height) <= tolerance and
+        abs(window_rect.left - host_left) <= tolerance and
+        abs(window_rect.top - host_top) <= tolerance and
+        abs(window_rect.right - host_right) <= tolerance and
+        abs(window_rect.bottom - host_bottom) <= tolerance)
 
 
 def _lens_exclusion_list(host, rect, extra_hwnds=()):
@@ -1180,6 +1206,8 @@ class CursorCtx:
     def __init__(self):
         self.screen = user32.GetDC(None)
         self.mem = gdi32.CreateCompatibleDC(self.screen)
+        arrow = user32.LoadCursorW(None, ctypes.cast(32512, wt.LPCWSTR))
+        self._fallback_arrow = user32.CopyIcon(arrow) if arrow else 0
         self._mono = {}
         self._sprites = OrderedDict()
         self._animations = {}
@@ -1216,9 +1244,10 @@ class CursorCtx:
             self._mono.pop(evicted, None)
             self._animations.pop(evicted, None)
 
-    def _sprite(self, hcursor):
+    def _sprite(self, hcursor, use_recording_override=True):
         with self._recording_lock:
-            if self._recording_role_override is not None:
+            if (use_recording_override and
+                    self._recording_role_override is not None):
                 hcursor = self._recording_role_override
             cursor_changed = hcursor != self._animation_cursor
             self._animation_cursor = hcursor
@@ -1239,6 +1268,26 @@ class CursorCtx:
                 self._sprites.move_to_end(hcursor)
                 return cached
             return self._load_static_sprite(source)
+
+    def _fallback_arrow_sprite(self):
+        if not self._fallback_arrow:
+            return None
+        return self._sprite(self._fallback_arrow, use_recording_override=False)
+
+    def _active_cursor_item(self, cursor_info, visible):
+        if _drag_modifier_held():
+            fallback = self._fallback_arrow_sprite()
+            if fallback is not None:
+                return self._fallback_arrow, fallback
+        with self._recording_lock:
+            override = self._recording_role_override
+        if override:
+            item = self._sprite(override)
+            return (override, item) if item is not None else (0, None)
+        item = (self._sprite(cursor_info.hCursor)
+                if visible and cursor_info.hCursor else None)
+        active_handle = cursor_info.hCursor if item is not None else 0
+        return active_handle, item
 
     @staticmethod
     def _make_color_sprite(pixels, hx, hy, w, h):
@@ -1457,24 +1506,23 @@ class CursorCtx:
         if not user32.GetCursorInfo(ctypes.byref(ci)):
             return False
         visible = bool(ci.flags & 1)
-        if not visible:
+        active_handle, item = self._active_cursor_item(ci, visible)
+        if item is None:
             changed = self._animation_visible
             self._animation_visible = False
             self._animation_item = None
             self._animation_cursor = None
             return changed
-        item = self._sprite(ci.hCursor)
-        if item is None:
-            return False
         pixels, aux, alpha_or_xor = item[:3]
         previous = self._animation_item
-        changed = not self._animation_visible or previous is None or previous[0] != ci.hCursor
+        changed = (not self._animation_visible or previous is None or
+                   previous[0] != active_handle)
         if not changed:
             if pixels is None:
                 changed = aux != previous[2] or alpha_or_xor != previous[3]
             else:
                 changed = pixels != previous[1]
-        self._animation_item = (ci.hCursor, pixels, aux, alpha_or_xor)
+        self._animation_item = (active_handle, pixels, aux, alpha_or_xor)
         self._animation_visible = True
         return changed
 
@@ -1484,9 +1532,9 @@ class CursorCtx:
             return
         ci = CURSORINFO()
         ci.cbSize = ctypes.sizeof(CURSORINFO)
-        if not user32.GetCursorInfo(ctypes.byref(ci)) or not (ci.flags & 1):
-            return
-        item = self._sprite(ci.hCursor)
+        info_ok = bool(user32.GetCursorInfo(ctypes.byref(ci)))
+        visible = info_ok and bool(ci.flags & 1)
+        _, item = self._active_cursor_item(ci, visible)
         if item is None:
             return
         pixels, aux, alpha_or_xor, hx, hy, cw, ch = item
@@ -1569,6 +1617,9 @@ class CursorCtx:
 
     def close(self):
         self._clear_cache()
+        if self._fallback_arrow:
+            user32.DestroyCursor(self._fallback_arrow)
+            self._fallback_arrow = 0
         gdi32.DeleteDC(self.mem)
         user32.ReleaseDC(None, self.screen)
 
@@ -1576,7 +1627,10 @@ class CursorCtx:
 # ---------------- 录屏可见：v0.7.11 边沿 proxy＋预测走廊＋系统角色稳态 ----------------
 RECORDING_PROXY_SIZE = 96
 ENTRY_BRAKE_DURATION = 0.080
-EXIT_ARROW_RESTORE_DELAY = 0.020
+EXIT_ARROW_STABLE_PROBES = 3
+EXIT_ARROW_RESTORE_MAX = 0.080
+EXIT_ARROW_ACTUAL_GRACE = 0.012
+EXIT_BRAKE_MAX = 0.120
 ENTRY_EDGE_MAX_DEPTH = 3
 WATCH_INTERVAL_SECONDS = 0.0005
 WATCH_VELOCITY_WINDOW = 0.006
@@ -1775,6 +1829,7 @@ class _RecordingSystemCursorGuard:
         self.factory = factory
         self.cursor_ctx = cursor_ctx
         self.originals = {}
+        self.original_roles = {}
         self.role_sources = {}
         self.prepared_transparent = {}
         self.transparent_roles = {}
@@ -1794,6 +1849,7 @@ class _RecordingSystemCursorGuard:
             source = user32.CopyIcon(handle)
             if source:
                 self.originals[handle] = source
+                self.original_roles[int(handle)] = role
                 self.role_sources[role] = source
         if 32512 not in self.role_sources:
             raise RuntimeError("无法保存系统箭头光标")
@@ -1810,12 +1866,15 @@ class _RecordingSystemCursorGuard:
                     raise ctypes.WinError(ctypes.get_last_error())
                 self.prepared_transparent[role] = handle
 
-    def hide(self):
-        if self.active:
-            return
+    def hide(self, roles=None):
         self.prepare()
+        selected = set(self.role_sources if roles is None else roles)
+        selected.intersection_update(self.role_sources)
+        selected.difference_update(self.dirty)
+        if not selected:
+            return
         try:
-            for role in sorted(self.role_sources, key=lambda item: item != 32512):
+            for role in sorted(selected, key=lambda item: item != 32512):
                 transparent = self.prepared_transparent.pop(role)
                 local_before = user32.GetCursor()
                 info_before = CURSORINFO()
@@ -1900,6 +1959,13 @@ class _RecordingSystemCursorGuard:
                 return source
         return None
 
+    def role_handle_transparent(self, handle):
+        """SetSystemCursor 可能保留原角色句柄编号，只替换其图像内容。"""
+        if not handle:
+            return False
+        role = self.original_roles.get(int(handle))
+        return role is not None and role in self.dirty
+
     def close(self):
         try:
             self.restore()
@@ -1916,6 +1982,7 @@ class _RecordingSystemCursorGuard:
             for source in set(self.originals.values()):
                 user32.DestroyCursor(source)
             self.originals.clear()
+            self.original_roles.clear()
             self.role_sources.clear()
             self.transparent_roles.clear()
 
@@ -1968,6 +2035,15 @@ class _RecordingEdgeProxy:
         self.transition_last_state = None
         self.show_allowed = True
         self.last_notify_handle = None
+        self._arrow_restore_pending = False
+        self._arrow_restore_deadline = 0.0
+        self._arrow_restore_stable_handle = 0
+        self._arrow_restore_stable_count = 0
+        self._arrow_restore_arrow_since = 0.0
+        self._arrow_restore_tag = ""
+        self._pending_override_source = None
+        self._pending_override_count = 0
+        self._pending_override_since = 0.0
 
     def attach_zone(self, zone):
         if zone.key != self.zone.key:
@@ -2017,6 +2093,9 @@ class _RecordingEdgeProxy:
                     f"new=0x{int(source or 0):X}")
             self.cursor_source = source
             self.last_visible_source = source
+        self._pending_override_source = None
+        self._pending_override_count = 0
+        self._pending_override_since = 0.0
         self.cursor_ctx.set_recording_override(self.cursor_source)
 
     def refresh_cursor_override(self):
@@ -2027,6 +2106,21 @@ class _RecordingEdgeProxy:
         source = self._visible_cursor_source(info.hCursor, self.cursor_source)
         if not source:
             return
+        if ((self.inside or self.armed) and self.cursor_source and
+                source != self.cursor_source):
+            now = time.perf_counter()
+            if source != self._pending_override_source:
+                self._pending_override_source = source
+                self._pending_override_count = 1
+                self._pending_override_since = now
+            else:
+                self._pending_override_count += 1
+            if (self._pending_override_count < 4 or
+                    now - self._pending_override_since < 0.008):
+                return
+        self._pending_override_source = None
+        self._pending_override_count = 0
+        self._pending_override_since = 0.0
         if (self.armed and self.prepared_frames and
                 self.factory.base_source(self.prepared_frames[0]) !=
                 self.factory.base_source(source)):
@@ -2148,7 +2242,8 @@ class _RecordingEdgeProxy:
     def _start_exit_brake(self, source):
         """出圈交接锁：冻结继续移动，等 proxy 完成一次 EV 可感知的可见切换。"""
         with self.brake_lock:
-            if self.entry_brake_active or not self.proxy_enabled:
+            if (self.entry_brake_active or not self.proxy_enabled or
+                    self._mouse_button_down()):
                 return
             point = wt.POINT()
             if not user32.GetCursorPos(ctypes.byref(point)) or self.zone.contains(point.x, point.y):
@@ -2161,7 +2256,8 @@ class _RecordingEdgeProxy:
             self.entry_brake_predictive = False
             self.entry_brake_manual = True
             self.entry_brake_origin = "exit_handoff"
-            self.entry_brake_deadline = None
+            self.entry_brake_deadline = (
+                time.perf_counter() + EXIT_BRAKE_MAX)
             _log_cursor(f"出圈交接锁：pos=({point.x},{point.y})，3x3px，来源={source}")
 
     def _release_entry_brake(self, reason):
@@ -2184,7 +2280,8 @@ class _RecordingEdgeProxy:
                 return
             if self._mouse_button_down() and self.entry_brake_origin != "exit_handoff":
                 self._release_entry_brake("检测到鼠标键按下，提前放行")
-            elif (not self.entry_brake_manual and
+            elif ((not self.entry_brake_manual or
+                   self.entry_brake_origin == "exit_handoff") and
                   self.entry_brake_deadline is not None and
                   time.perf_counter() >= self.entry_brake_deadline):
                 self._release_entry_brake("锁定时长结束")
@@ -2424,6 +2521,132 @@ class _RecordingEdgeProxy:
                     f"wait_ms={wait_ms:.2f} retry_ms={retry_ms:.2f}")
         return info.hCursor == active_handle
 
+    def _cursor_handle_is_transparent(self, handle):
+        if not handle:
+            return True
+        handle = int(handle)
+        transparent = int(self.factory.transparent or 0)
+        if transparent and handle == transparent:
+            return True
+        if handle in self.system_guard.transparent_roles:
+            return True
+        if self.system_guard.role_handle_transparent(handle):
+            return True
+        return bool(
+            transparent and
+            int(self.factory.base_source(handle) or 0) == transparent)
+
+    def _confirm_visible_cursor(self, handle, tag, timeout=0.036):
+        """恢复 Mag 系统指针前，确认 proxy 可见形态已经稳定。"""
+        deadline = time.perf_counter() + timeout
+        stable = 0
+        reasserts = 0
+        while time.perf_counter() < deadline:
+            _recording_pump_messages(0.001)
+            info = CURSORINFO()
+            info.cbSize = ctypes.sizeof(info)
+            matched = bool(
+                user32.GetCursorInfo(ctypes.byref(info)) and
+                self._cursor_matches(
+                    info.hCursor, handle, allow_equivalent=True))
+            if matched:
+                stable += 1
+                if stable >= 2:
+                    _log_cursor(
+                        f"proxy[{tag}] visible-stable "
+                        f"handle=0x{int(handle or 0):X} "
+                        f"global=0x{int(info.hCursor or 0):X}")
+                    return True
+            else:
+                stable = 0
+                if reasserts < 2:
+                    user32.SetClassLongPtrW(
+                        self.proxy, GCLP_HCURSOR, handle)
+                    user32.SetCursor(handle)
+                    reasserts += 1
+        final = _recording_cursor_info(tag + "-timeout")
+        _log_cursor(
+            f"proxy[{tag}] visible-confirm-timeout "
+            f"desired=0x{int(handle or 0):X} "
+            f"global=0x{int(final.hCursor or 0):X} "
+            f"reasserts={reasserts}")
+        return False
+
+    def _defer_arrow_restore(self, tag):
+        if 32512 not in self.system_guard.dirty:
+            return
+        self._arrow_restore_pending = True
+        self._arrow_restore_deadline = (
+            time.perf_counter() + EXIT_ARROW_RESTORE_MAX)
+        self._arrow_restore_stable_handle = 0
+        self._arrow_restore_stable_count = 0
+        self._arrow_restore_arrow_since = 0.0
+        self._arrow_restore_tag = tag
+        _log_cursor(
+            f"proxy[{tag}] Arrow 非阻塞恢复，上限 "
+            f"{EXIT_ARROW_RESTORE_MAX * 1000:.0f}ms")
+
+    def _finish_deferred_arrow_restore(self, reason):
+        if not self._arrow_restore_pending:
+            return
+        tag = self._arrow_restore_tag or "arrow-restore"
+        self._arrow_restore_pending = False
+        self._arrow_restore_stable_handle = 0
+        self._arrow_restore_stable_count = 0
+        self._arrow_restore_arrow_since = 0.0
+        try:
+            if 32512 in self.system_guard.dirty:
+                self.system_guard.restore()
+            _log_cursor(f"proxy[{tag}] Arrow 恢复 reason={reason}")
+        except Exception as exc:
+            _log_cursor(f"proxy[{tag}] Arrow 恢复失败：{exc!r}")
+
+    def _service_deferred_arrow_restore(self):
+        if not self._arrow_restore_pending:
+            return
+        if self.inside:
+            self._arrow_restore_pending = False
+            self._arrow_restore_stable_handle = 0
+            self._arrow_restore_stable_count = 0
+            self._arrow_restore_arrow_since = 0.0
+            return
+        now = time.perf_counter()
+        if now >= self._arrow_restore_deadline:
+            self._finish_deferred_arrow_restore("timeout")
+            return
+        info = CURSORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if not user32.GetCursorInfo(ctypes.byref(info)):
+            self._arrow_restore_stable_handle = 0
+            self._arrow_restore_stable_count = 0
+            self._arrow_restore_arrow_since = 0.0
+            return
+        handle = int(info.hCursor or 0)
+        role = self.system_guard.original_roles.get(handle)
+        proxy_copy = handle in self.factory.copies
+        transparent = self._cursor_handle_is_transparent(handle)
+        if role == 32512 and not proxy_copy:
+            if not self._arrow_restore_arrow_since:
+                self._arrow_restore_arrow_since = now
+            elif now - self._arrow_restore_arrow_since >= EXIT_ARROW_ACTUAL_GRACE:
+                self._finish_deferred_arrow_restore("actual-arrow")
+                return
+        else:
+            self._arrow_restore_arrow_since = 0.0
+        eligible = bool(
+            handle and role != 32512 and not proxy_copy and
+            not transparent and info.flags & 1)
+        if eligible and handle == self._arrow_restore_stable_handle:
+            self._arrow_restore_stable_count += 1
+        elif eligible:
+            self._arrow_restore_stable_handle = handle
+            self._arrow_restore_stable_count = 1
+        else:
+            self._arrow_restore_stable_handle = 0
+            self._arrow_restore_stable_count = 0
+        if self._arrow_restore_stable_count >= EXIT_ARROW_STABLE_PROBES:
+            self._finish_deferred_arrow_restore("cursor-stable")
+
     def _destroy_proxy(self, tag):
         if self.proxy is not None:
             handle = self.proxy
@@ -2542,6 +2765,12 @@ class _RecordingEdgeProxy:
         source = self._visible_cursor_source(real.hCursor, self.cursor_source)
         self.set_cursor_override(source)
         self.mag_hide(True)
+        # 目标窗口在 proxy 接管前可能先提交类默认 Arrow；只预隐藏 Arrow，
+        # IBeam/Hand 等真实角色仍由目标窗口继续管理。
+        try:
+            self.system_guard.hide((32512,))
+        except Exception as exc:
+            _log_cursor(f"Arrow 入口预隐藏失败：{exc!r}")
         try:
             fast_path = bool(self.armed and self.proxy is not None and self.prepared_frames)
             if fast_path:
@@ -2683,14 +2912,8 @@ class _RecordingEdgeProxy:
             # proxy 仍命中时提交可见形态；park 后由目标窗口重新获得 cursor 所有权。
             user32.SetClassLongPtrW(self.proxy, GCLP_HCURSOR, visible_handle)
             user32.SetCursor(visible_handle)
-            restore_deadline = time.perf_counter() + 0.002
-            while time.perf_counter() < restore_deadline:
-                info = CURSORINFO()
-                info.cbSize = ctypes.sizeof(info)
-                if (user32.GetCursorInfo(ctypes.byref(info)) and
-                        info.hCursor == visible_handle):
-                    break
-                _recording_pump_messages(0.0005)
+            visible_stable = self._confirm_visible_cursor(
+                visible_handle, tag + "-visible")
             self._log_cursor_state(tag + "-visible-committed")
             self.show_allowed = True
             if (self.cursor_show_event is not None and
@@ -2701,6 +2924,9 @@ class _RecordingEdgeProxy:
                 show_ready = self.cursor_show_event.wait(timeout=0.040)
                 if not show_ready:
                     _log_cursor(f"proxy[{tag}] 等待系统游标恢复显示超时")
+                if not visible_stable:
+                    _log_cursor(
+                        f"proxy[{tag}] 可见形态未确认，Mag 系统光标延迟显示")
             else:
                 self.mag_hide(False)
             self._log_cursor_state(tag + "-mag-show-requested")
@@ -2732,14 +2958,7 @@ class _RecordingEdgeProxy:
                     False, source or self.cursor_source,
                     prepared_handle=parked_visible)
                 if defer_arrow and 32512 in self.system_guard.dirty:
-                    _log_cursor(
-                        f"Arrow role 延迟恢复：{EXIT_ARROW_RESTORE_DELAY * 1000:.0f}ms")
-                    if self.entry_brake_active:
-                        self._pump_entry_brake(EXIT_ARROW_RESTORE_DELAY)
-                    else:
-                        _recording_pump_messages(EXIT_ARROW_RESTORE_DELAY)
-                    self.system_guard.restore()
-                    self._log_cursor_state(tag + "-roles-final")
+                    self._defer_arrow_restore(tag)
             finally:
                 self._release_entry_brake("出圈交接已完成")
             self._log_cursor_state(tag + "-after-park")
@@ -2751,6 +2970,7 @@ class _RecordingEdgeProxy:
         self.refresh_cursor_override()
 
     def close(self):
+        self._finish_deferred_arrow_restore("close")
         self._release_entry_brake("录屏指针守卫退出")
         self._destroy_proxy("close")
         try:
@@ -3097,7 +3317,11 @@ class RecordingCursorGuard:
                             lab._release_entry_brake("录屏 proxy 停用")
                     else:
                         point = wt.POINT()
-                        if user32.GetCursorPos(ctypes.byref(point)):
+                        drag_input_active = (
+                            _drag_modifier_held() and
+                            lab._mouse_button_down())
+                        if (not drag_input_active and
+                                user32.GetCursorPos(ctypes.byref(point))):
                             now_inside = lab.zone.contains(point.x, point.y)
                             if lab.inside and not now_inside:
                                 lab.leave_zone()
@@ -3118,6 +3342,7 @@ class RecordingCursorGuard:
                         left_was_down = left_down
                         lab._service_entry_brake()
                         lab.maintain_preparation()
+                    lab._service_deferred_arrow_restore()
                     if lab.inside or lab.armed or lab.proxy is not None:
                         lab.refresh_cursor_override()
                 except Exception as exc:
@@ -5085,7 +5310,7 @@ def main():
               if visible:
                   # 按住 Alt 时临时取消穿透，允许拖动/滚轮/右键（松开后恢复）。
                   # LL 钩子已做即时翻转，这里是兜底；apply_click_through 幂等，双路无害。
-                  alt_held = bool(user32.GetAsyncKeyState(DRAG_VK) & 0x8000)
+                  alt_held = _drag_modifier_held()
                   apply_click_through(not alt_held)
 
                   d = CFG["diameter"]
