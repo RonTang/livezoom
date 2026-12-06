@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.59"
+__version__ = "0.34.60"
 
 import base64
 import ctypes
@@ -480,6 +480,17 @@ _DRAG_KEY_ALIASES = {           # LL 钩子通常报告左右键，而非通用�
 def _drag_modifier_held():
     return any(bool(user32.GetAsyncKeyState(vk) & 0x8000)
                for vk in _DRAG_KEY_ALIASES.get(DRAG_VK, {DRAG_VK}))
+
+
+def _restore_system_cursors_best_effort():
+    """异常退出兜底：即使业务清理未完成，也重载并刷新用户系统指针。"""
+    try:
+        user32.SystemParametersInfoW(0x0057, 0, None, 0)   # SPI_SETCURSORS
+        point = wt.POINT()
+        if user32.GetCursorPos(ctypes.byref(point)):
+            user32.SetCursorPos(point.x, point.y)
+    except _NATIVE_ERRORS:
+        pass
 
 
 HOTKEY_TOGGLE = 1               # Ctrl+Alt+H  显示 / 隐藏（非 PPT 全屏状态下）
@@ -6550,3 +6561,4 @@ if __name__ == "__main__":
         print("[exit] KeyboardInterrupt 在 __main__ 层拦截", flush=True)
     finally:
         winmm.timeEndPeriod(1)
+        _restore_system_cursors_best_effort()
