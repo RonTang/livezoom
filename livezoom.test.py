@@ -616,6 +616,7 @@ _LL_HOOK = None
 _ll_cb_ref = None
 _MOUSE_LL_HOOK = None
 _mouse_ll_cb_ref = None
+OFFICE_BASE_WATCH_SECONDS = 1.500
 OFFICE_MENU_SESSION_SECONDS = 30.0
 OFFICE_WATCH_INTERVAL_SECONDS = 0.008
 WM_LBUTTONDOWN = 0x0201
@@ -3511,6 +3512,8 @@ class TooltipHitThroughGuard:
         self.click_watch_lock = threading.Lock()
         self.click_watch_until = 0.0
         self.click_watch_thread = None
+        self.office_base_watch_until = 0.0
+        self.office_menu_until = 0.0
         self.office_menu_session_active = False
         self.hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3562,32 +3565,37 @@ class TooltipHitThroughGuard:
 
     def raise_for_office_pointer(self, message):
         if not self.is_visible():
-            self._stop_office_menu_session()
+            self._clear_office_watch()
             return False
         if message not in (WM_LBUTTONDOWN, WM_RBUTTONDOWN):
             return False
-        with self.click_watch_lock:
-            session_active = self.office_menu_session_active
-        if session_active:
-            self._stop_office_menu_session()
-            return False
         is_office, is_menu_entry = _cursor_office_target_kind()
-        if not (is_office and is_menu_entry):
-            return False
-        result = self._raise_host_above_peer()
-        self._start_office_menu_session()
-        return result
-
-    def _start_office_menu_session(self):
+        now = time.perf_counter()
         with self.click_watch_lock:
-            self.office_menu_session_active = True
-            self.click_watch_until = (
-                time.perf_counter() + OFFICE_MENU_SESSION_SECONDS)
+            was_menu_active = self.office_menu_session_active
+            if was_menu_active:
+                self.office_menu_session_active = False
+                self.office_menu_until = 0.0
+            if is_office:
+                self.office_base_watch_until = max(
+                    self.office_base_watch_until,
+                    now + OFFICE_BASE_WATCH_SECONDS)
+                if not was_menu_active and is_menu_entry:
+                    self.office_menu_session_active = True
+                    self.office_menu_until = (
+                        now + OFFICE_MENU_SESSION_SECONDS)
+            self.click_watch_until = max(
+                self.office_base_watch_until, self.office_menu_until)
         self.click_watch_ready.set()
+        if not is_office:
+            return False
+        return self._raise_host_above_peer()
 
-    def _stop_office_menu_session(self):
+    def _clear_office_watch(self):
         with self.click_watch_lock:
             self.office_menu_session_active = False
+            self.office_base_watch_until = 0.0
+            self.office_menu_until = 0.0
             self.click_watch_until = 0.0
         self.click_watch_ready.set()
 
@@ -3597,13 +3605,18 @@ class TooltipHitThroughGuard:
                 continue
             self.click_watch_ready.clear()
             while not self.click_watch_stop.is_set():
-                with self.click_watch_lock:
-                    deadline = self.click_watch_until
                 now = time.perf_counter()
+                with self.click_watch_lock:
+                    if self.office_base_watch_until <= now:
+                        self.office_base_watch_until = 0.0
+                    if self.office_menu_until <= now:
+                        self.office_menu_session_active = False
+                        self.office_menu_until = 0.0
+                    deadline = max(
+                        self.office_base_watch_until,
+                        self.office_menu_until)
+                    self.click_watch_until = deadline
                 if now >= deadline:
-                    with self.click_watch_lock:
-                        if self.click_watch_until <= now:
-                            self.office_menu_session_active = False
                     break
                 if self.is_visible():
                     self._raise_host_above_peer()
@@ -3699,7 +3712,7 @@ class TooltipHitThroughGuard:
         return bool(self.hook)
 
     def close(self):
-        self._stop_office_menu_session()
+        self._clear_office_watch()
         self.click_watch_stop.set()
         self.click_watch_ready.set()
         if self.click_watch_thread is not None:
