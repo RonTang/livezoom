@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.54"
+__version__ = "0.34.55"
 
 import base64
 import ctypes
@@ -689,8 +689,8 @@ _LL_HOOK = None
 _ll_cb_ref = None
 _MOUSE_LL_HOOK = None
 _mouse_ll_cb_ref = None
-OFFICE_CLICK_WATCH_SECONDS = 5.0
-OFFICE_WATCH_INTERVAL_SECONDS = 0.002
+OFFICE_WATCH_IDLE_SECONDS = 0.120
+OFFICE_WATCH_INTERVAL_SECONDS = 0.008
 _POINTER_INPUT_EVENTS = {
     0x0201,  # WM_LBUTTONDOWN
     0x0202,  # WM_LBUTTONUP
@@ -3734,11 +3734,6 @@ class TooltipHitThroughGuard:
         self.modified = set()
         self.fallback_tooltips = set()
         self.fallback_lock = threading.Lock()
-        self.click_watch_ready = threading.Event()
-        self.click_watch_stop = threading.Event()
-        self.click_watch_lock = threading.Lock()
-        self.click_watch_until = 0.0
-        self.click_watch_thread = None
         self.tooltip_log_lock = threading.Lock()
         self.tooltip_log_last = {}
         self.tooltip_log_suppressed = {}
@@ -3752,6 +3747,12 @@ class TooltipHitThroughGuard:
         self.helper_burst_last = 0.0
         self.helper_burst_reason = ""
         self.helper_burst_thread = None
+        self.office_watch_ready = threading.Event()
+        self.office_watch_stop = threading.Event()
+        self.office_watch_lock = threading.Lock()
+        self.office_watch_until = 0.0
+        self.office_watch_reason = ""
+        self.office_watch_thread = None
         self.hook = None
         self.office_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -4048,6 +4049,47 @@ class TooltipHitThroughGuard:
             host, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
 
+    def _arm_office_watch(self, reason):
+        """只按真实 Office 交互续租短 watchdog，空闲后立即停止。"""
+        if not self.is_visible():
+            return
+        now = time.perf_counter()
+        with self.office_watch_lock:
+            self.office_watch_until = max(
+                self.office_watch_until, now + OFFICE_WATCH_IDLE_SECONDS)
+            self.office_watch_reason = reason
+        self.office_watch_ready.set()
+
+    def _office_watch_loop(self):
+        while not self.office_watch_stop.is_set():
+            if not self.office_watch_ready.wait(0.5):
+                continue
+            self.office_watch_ready.clear()
+            started = time.perf_counter()
+            calls = successes = 0
+            while not self.office_watch_stop.is_set():
+                with self.office_watch_lock:
+                    deadline = self.office_watch_until
+                    reason = self.office_watch_reason
+                now = time.perf_counter()
+                if now >= deadline:
+                    with self.office_watch_lock:
+                        if self.office_watch_until <= now:
+                            self.office_watch_until = 0.0
+                    break
+                if self.is_visible():
+                    calls += 1
+                    successes += int(self._raise_host_above_peer())
+                self.office_watch_stop.wait(
+                    min(OFFICE_WATCH_INTERVAL_SECONDS,
+                        max(0.0, deadline - now)))
+            if calls:
+                self._log_tooltip_event(
+                    ("office_watch", reason, calls),
+                    f"OFFICE_WATCH_DONE reason={reason!r} calls={calls} "
+                    f"successes={successes} "
+                    f"elapsed_us={(time.perf_counter() - started) * 1e6:.1f}")
+
     def raise_for_office_pointer(self, pointer_event=0):
         if not self.is_visible():
             return False
@@ -4059,10 +4101,8 @@ class TooltipHitThroughGuard:
             return False
         started = time.perf_counter()
         result = self._raise_host_above_peer()
-        with self.click_watch_lock:
-            self.click_watch_until = (
-                time.perf_counter() + OFFICE_CLICK_WATCH_SECONDS)
-        self.click_watch_ready.set()
+        self._arm_office_watch(
+            f"pointer-{_POINTER_EVENT_NAMES.get(pointer_event, hex(pointer_event))}")
         event_name = _POINTER_EVENT_NAMES.get(pointer_event, hex(pointer_event))
         message = (
             f"POINTER {event_name} result={result} pos=({point.x},{point.y}) "
@@ -4075,39 +4115,6 @@ class TooltipHitThroughGuard:
         if _window_is_word(target) or _window_is_word(root):
             _log_word_submenu(message.replace("POINTER ", "CLICK ", 1))
         return result
-
-    def _clear_click_watch(self):
-        with self.click_watch_lock:
-            self.click_watch_until = 0.0
-        self.click_watch_ready.set()
-
-    def _click_watch_loop(self):
-        while not self.click_watch_stop.is_set():
-            if not self.click_watch_ready.wait(0.5):
-                continue
-            self.click_watch_ready.clear()
-            started = time.perf_counter()
-            calls = successes = 0
-            while not self.click_watch_stop.is_set():
-                with self.click_watch_lock:
-                    deadline = self.click_watch_until
-                now = time.perf_counter()
-                if now >= deadline:
-                    with self.click_watch_lock:
-                        if self.click_watch_until <= now:
-                            self.click_watch_until = 0.0
-                    break
-                if self.is_visible():
-                    calls += 1
-                    successes += int(self._raise_host_above_peer())
-                self.click_watch_stop.wait(
-                    min(OFFICE_WATCH_INTERVAL_SECONDS,
-                        max(0.0, deadline - now)))
-            if calls:
-                self._log_tooltip_event(
-                    ("watch",),
-                    f"WATCH DONE calls={calls} successes={successes} "
-                    f"elapsed_us={(time.perf_counter() - started) * 1e6:.1f}")
 
     def _make_hit_through(self, hwnd):
         class_name = (wt.WCHAR * 256)()
@@ -4166,8 +4173,6 @@ class TooltipHitThroughGuard:
             user32.GetAncestor(cursor_target, GA_ROOT) or cursor_target)
         host = int(self.get_host() or 0)
         started = time.perf_counter()
-        with self.click_watch_lock:
-            watch_remaining = max(0.0, self.click_watch_until - started)
         before_above = bool(
             self.is_visible() and host and
             self._tooltip_is_above_host(root, host))
@@ -4187,6 +4192,12 @@ class TooltipHitThroughGuard:
                         self._tooltip_is_above_host(root, host)):
                     break
                 time.sleep(0.002)
+        if (before_above or
+                (event in (0x8004, 0x8005, 0x8013) and
+                 user32.IsWindowVisible(hwnd_value))):
+            self._arm_office_watch(
+                f"{'word' if is_word else 'wps'}-"
+                f"{_WORD_EVENT_NAMES.get(event, hex(event))}")
         after_above = bool(
             self.is_visible() and host and
             self._tooltip_is_above_host(root, host))
@@ -4197,7 +4208,7 @@ class TooltipHitThroughGuard:
             f"cursor=({point.x},{point.y}) "
             f"target={_word_window_diag(cursor_target)} "
             f"cursor_root={_word_window_diag(cursor_root)} "
-            f"lens={_word_window_diag(host)} watch_us={watch_remaining * 1e6:.0f} "
+            f"lens={_word_window_diag(host)} "
             f"before_above={before_above} result={result} attempts={attempts} "
             f"after_above={after_above} "
             f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
@@ -4234,6 +4245,7 @@ class TooltipHitThroughGuard:
                     action = bool(user32.SetWindowPos(
                         self.get_host(), -1, 0, 0, 0, 0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+                    self._arm_office_watch("tooltip-show")
                 if self.cursor_guard.roles_transparent:
                     self._make_hit_through(hwnd_value)
         elif event == 0x8003:  # HIDE
@@ -4290,13 +4302,14 @@ class TooltipHitThroughGuard:
         return False
 
     def install(self):
-        self.click_watch_thread = threading.Thread(
-            target=self._click_watch_loop, daemon=True)
-        self.click_watch_thread.start()
         self.helper_burst_thread = threading.Thread(
             target=self._helper_burst_loop,
             name="office-helper-snapshot-burst", daemon=True)
         self.helper_burst_thread.start()
+        self.office_watch_thread = threading.Thread(
+            target=self._office_watch_loop,
+            name="office-event-watch", daemon=True)
+        self.office_watch_thread.start()
         self.hook = user32.SetWinEventHook(
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
         self.office_hook = user32.SetWinEventHook(
@@ -4309,17 +4322,16 @@ class TooltipHitThroughGuard:
         return bool(self.hook and self.office_hook)
 
     def close(self):
-        self._clear_click_watch()
-        self.click_watch_stop.set()
-        self.click_watch_ready.set()
         self.helper_burst_stop.set()
         self.helper_burst_ready.set()
-        if self.click_watch_thread is not None:
-            self.click_watch_thread.join(timeout=0.25)
-            self.click_watch_thread = None
+        self.office_watch_stop.set()
+        self.office_watch_ready.set()
         if self.helper_burst_thread is not None:
             self.helper_burst_thread.join(timeout=0.5)
             self.helper_burst_thread = None
+        if self.office_watch_thread is not None:
+            self.office_watch_thread.join(timeout=0.5)
+            self.office_watch_thread = None
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
         with self.fallback_lock:
