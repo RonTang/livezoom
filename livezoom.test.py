@@ -648,7 +648,6 @@ _MOUSE_LL_HOOK = None
 _mouse_ll_cb_ref = None
 OFFICE_CLICK_WATCH_SECONDS = 10.0
 OFFICE_WATCH_INTERVAL_SECONDS = 0.008
-OFFICE_BURST_INTERVAL_SECONDS = 0.002
 _POINTER_INPUT_EVENTS = {
     0x0201,  # WM_LBUTTONDOWN
     0x0202,  # WM_LBUTTONUP
@@ -3583,8 +3582,6 @@ class TooltipHitThroughGuard:
         self.click_watch_lock = threading.Lock()
         self.click_watch_until = 0.0
         self.click_watch_thread = None
-        self.click_burst_ready = threading.Event()
-        self.click_burst_thread = None
         self.hook = None
         self.office_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3652,7 +3649,6 @@ class TooltipHitThroughGuard:
             self.click_watch_until = (
                 time.perf_counter() + OFFICE_CLICK_WATCH_SECONDS)
         self.click_watch_ready.set()
-        self.click_burst_ready.set()
         if _window_is_word(target) or _window_is_word(root):
             _log_word_submenu(
                 f"CLICK pos=({point.x},{point.y}) "
@@ -3686,23 +3682,6 @@ class TooltipHitThroughGuard:
                     self._raise_host_above_peer()
                 self.click_watch_stop.wait(
                     min(OFFICE_WATCH_INTERVAL_SECONDS,
-                        max(0.0, deadline - now)))
-
-    def _click_burst_loop(self):
-        while not self.click_watch_stop.is_set():
-            if not self.click_burst_ready.wait(0.5):
-                continue
-            self.click_burst_ready.clear()
-            while not self.click_watch_stop.is_set():
-                with self.click_watch_lock:
-                    deadline = self.click_watch_until
-                now = time.perf_counter()
-                if now >= deadline:
-                    break
-                if self.is_visible():
-                    self._raise_host_above_peer()
-                self.click_watch_stop.wait(
-                    min(OFFICE_BURST_INTERVAL_SECONDS,
                         max(0.0, deadline - now)))
 
     def _make_hit_through(self, hwnd):
@@ -3832,9 +3811,6 @@ class TooltipHitThroughGuard:
         self.click_watch_thread = threading.Thread(
             target=self._click_watch_loop, daemon=True)
         self.click_watch_thread.start()
-        self.click_burst_thread = threading.Thread(
-            target=self._click_burst_loop, daemon=True)
-        self.click_burst_thread.start()
         self.hook = user32.SetWinEventHook(
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
         self.office_hook = user32.SetWinEventHook(
@@ -3850,13 +3826,9 @@ class TooltipHitThroughGuard:
         self._clear_click_watch()
         self.click_watch_stop.set()
         self.click_watch_ready.set()
-        self.click_burst_ready.set()
         if self.click_watch_thread is not None:
             self.click_watch_thread.join(timeout=0.25)
             self.click_watch_thread = None
-        if self.click_burst_thread is not None:
-            self.click_burst_thread.join(timeout=0.25)
-            self.click_burst_thread = None
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
         with self.fallback_lock:
