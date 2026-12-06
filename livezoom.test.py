@@ -618,7 +618,7 @@ _MOUSE_LL_HOOK = None
 _mouse_ll_cb_ref = None
 WM_MOUSEMOVE = 0x0200
 OFFICE_CLICK_WATCH_SECONDS = 0.200
-OFFICE_MOVE_WATCH_SECONDS = 0.800
+OFFICE_MOVE_WATCH_SECONDS = 0.200
 OFFICE_WATCH_INTERVAL_SECONDS = 0.008
 _POINTER_INPUT_EVENTS = {
     WM_MOUSEMOVE,
@@ -3549,8 +3549,9 @@ class TooltipHitThroughGuard:
         if not self.is_visible() or not _cursor_target_is_office():
             return False
         if message == WM_MOUSEMOVE:
+            result = self._raise_host_above_peer()
             self._arm_click_watch(OFFICE_MOVE_WATCH_SECONDS)
-            return True
+            return result
         result = self._raise_host_above_peer()
         self._arm_click_watch(OFFICE_CLICK_WATCH_SECONDS)
         return result
