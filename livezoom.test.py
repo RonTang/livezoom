@@ -616,13 +616,14 @@ _LL_HOOK = None
 _ll_cb_ref = None
 _MOUSE_LL_HOOK = None
 _mouse_ll_cb_ref = None
-OFFICE_CLICK_WATCH_SECONDS = 1.500
+OFFICE_MENU_SESSION_SECONDS = 30.0
 OFFICE_WATCH_INTERVAL_SECONDS = 0.008
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
 _POINTER_INPUT_EVENTS = {
-    0x0201,  # WM_LBUTTONDOWN
-    0x0202,  # WM_LBUTTONUP
-    0x0204,  # WM_RBUTTONDOWN
-    0x0205,  # WM_RBUTTONUP
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 }
 
 def install_ll_hook(on_key, on_alt=None):
@@ -660,13 +661,13 @@ def install_ll_hook(on_key, on_alt=None):
     return bool(_LL_HOOK)
 
 
-def install_mouse_ll_hook(on_button):
-    """WH_MOUSE_LL：Office 点击后安排短时镜头抬升。"""
+def install_mouse_ll_hook(on_pointer):
+    """WH_MOUSE_LL：维护由实际 Office 点击驱动的菜单会话。"""
     global _MOUSE_LL_HOOK, _mouse_ll_cb_ref
 
     def _proc(code, wparam, lparam):
         if code >= 0 and int(wparam) in _POINTER_INPUT_EVENTS:
-            on_button()
+            on_pointer(int(wparam))
         return user32.CallNextHookEx(
             _MOUSE_LL_HOOK, code, wparam, lparam)
 
@@ -773,6 +774,9 @@ def _is_tooltip_window(hwnd):
 
 _OFFICE_PROCESS_NAMES = {"winword.exe", "wps.exe"}
 _OFFICE_PROCESS_CACHE = {}
+_OFFICE_MENU_HINTS = (
+    "mso", "netui", "commandbar", "bosa_sdm", "qt5qwindowpopup",
+    "#32768", "menu", "popup")
 
 
 def _process_exe_name(pid):
@@ -809,13 +813,26 @@ def _window_is_office(hwnd):
     return "microsoft word" in title_l or "wps office" in title_l
 
 
-def _cursor_target_is_office():
+def _window_is_office_menu_entry(hwnd):
+    class_name = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    title = (wt.WCHAR * 256)()
+    user32.GetWindowTextW(hwnd, title, len(title))
+    text = f"{class_name.value} {title.value}".lower()
+    return any(hint in text for hint in _OFFICE_MENU_HINTS)
+
+
+def _cursor_office_target_kind():
     point = wt.POINT()
     if not user32.GetCursorPos(ctypes.byref(point)):
-        return False
+        return False, False
     target = int(user32.WindowFromPoint(point) or 0)
     root = int(user32.GetAncestor(target, GA_ROOT) or target)
-    return _window_is_office(target) or _window_is_office(root)
+    is_office = _window_is_office(target) or _window_is_office(root)
+    is_menu_entry = (
+        _window_is_office_menu_entry(target) or
+        _window_is_office_menu_entry(root))
+    return is_office, is_menu_entry
 
 
 def _is_lens_render_window_identity(hwnd):
@@ -3494,6 +3511,7 @@ class TooltipHitThroughGuard:
         self.click_watch_lock = threading.Lock()
         self.click_watch_until = 0.0
         self.click_watch_thread = None
+        self.office_menu_session_active = False
         self.hook = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
@@ -3542,16 +3560,35 @@ class TooltipHitThroughGuard:
             host, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
 
-    def raise_for_office_pointer(self):
-        if not self.is_visible() or not _cursor_target_is_office():
+    def raise_for_office_pointer(self, message):
+        if not self.is_visible():
+            self._stop_office_menu_session()
+            return False
+        if message not in (WM_LBUTTONDOWN, WM_RBUTTONDOWN):
+            return False
+        with self.click_watch_lock:
+            session_active = self.office_menu_session_active
+        if session_active:
+            self._stop_office_menu_session()
+            return False
+        is_office, is_menu_entry = _cursor_office_target_kind()
+        if not (is_office and is_menu_entry):
             return False
         result = self._raise_host_above_peer()
-        self._arm_click_watch(OFFICE_CLICK_WATCH_SECONDS)
+        self._start_office_menu_session()
         return result
 
-    def _arm_click_watch(self, seconds):
+    def _start_office_menu_session(self):
         with self.click_watch_lock:
-            self.click_watch_until = time.perf_counter() + seconds
+            self.office_menu_session_active = True
+            self.click_watch_until = (
+                time.perf_counter() + OFFICE_MENU_SESSION_SECONDS)
+        self.click_watch_ready.set()
+
+    def _stop_office_menu_session(self):
+        with self.click_watch_lock:
+            self.office_menu_session_active = False
+            self.click_watch_until = 0.0
         self.click_watch_ready.set()
 
     def _click_watch_loop(self):
@@ -3564,6 +3601,9 @@ class TooltipHitThroughGuard:
                     deadline = self.click_watch_until
                 now = time.perf_counter()
                 if now >= deadline:
+                    with self.click_watch_lock:
+                        if self.click_watch_until <= now:
+                            self.office_menu_session_active = False
                     break
                 if self.is_visible():
                     self._raise_host_above_peer()
@@ -3659,6 +3699,7 @@ class TooltipHitThroughGuard:
         return bool(self.hook)
 
     def close(self):
+        self._stop_office_menu_session()
         self.click_watch_stop.set()
         self.click_watch_ready.set()
         if self.click_watch_thread is not None:
