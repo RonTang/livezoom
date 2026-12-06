@@ -616,7 +616,9 @@ _LL_HOOK = None
 _ll_cb_ref = None
 _MOUSE_LL_HOOK = None
 _mouse_ll_cb_ref = None
-_POINTER_BUTTON_EVENTS = {
+WM_MOUSEMOVE = 0x0200
+_POINTER_INPUT_EVENTS = {
+    WM_MOUSEMOVE,
     0x0201,  # WM_LBUTTONDOWN
     0x0202,  # WM_LBUTTONUP
     0x0204,  # WM_RBUTTONDOWN
@@ -658,13 +660,13 @@ def install_ll_hook(on_key, on_alt=None):
     return bool(_LL_HOOK)
 
 
-def install_mouse_ll_hook(on_button):
-    """WH_MOUSE_LL：Office 接收点击前安排镜头抬升。"""
+def install_mouse_ll_hook(on_pointer):
+    """WH_MOUSE_LL：Office 点击或移动时安排短时镜头抬升。"""
     global _MOUSE_LL_HOOK, _mouse_ll_cb_ref
 
     def _proc(code, wparam, lparam):
-        if code >= 0 and int(wparam) in _POINTER_BUTTON_EVENTS:
-            on_button()
+        if code >= 0 and int(wparam) in _POINTER_INPUT_EVENTS:
+            on_pointer(int(wparam))
         return user32.CallNextHookEx(
             _MOUSE_LL_HOOK, code, wparam, lparam)
 
@@ -3540,9 +3542,12 @@ class TooltipHitThroughGuard:
             host, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
 
-    def raise_for_office_pointer(self):
+    def raise_for_office_pointer(self, message):
         if not self.is_visible() or not _cursor_target_is_office():
             return False
+        if message == WM_MOUSEMOVE:
+            self._arm_click_watch()
+            return True
         result = self._raise_host_above_peer()
         self._arm_click_watch()
         return result
