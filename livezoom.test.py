@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.53"
+__version__ = "0.34.54"
 
 import base64
 import ctypes
@@ -3832,13 +3832,16 @@ class TooltipHitThroughGuard:
             reason = self.helper_burst_reason
             started = time.perf_counter()
             frames = 0
+            skipped = 0
             for index in range(8):
                 if self.helper_burst_stop.is_set():
                     break
                 self.inspect_office_helpers(capture=False)
                 host = int(self.get_host() or 0)
                 rect = wt.RECT()
-                if (host and self.helper_snapshot_count < 200 and
+                if (host and self.is_visible() and
+                        user32.IsWindowVisible(host) and
+                        self.helper_snapshot_count < 200 and
                         user32.GetWindowRect(host, ctypes.byref(rect))):
                     path = _capture_helper_snapshot(
                         rect.left - 240, rect.top - 240,
@@ -3849,9 +3852,12 @@ class TooltipHitThroughGuard:
                         _log_tooltip(
                             f"HELPER_BURST_FRAME reason={reason!r} "
                             f"index={index} path={path!r}")
+                else:
+                    skipped += 1
                 self.helper_burst_stop.wait(0.05)
             _log_tooltip(
                 f"HELPER_BURST_DONE reason={reason!r} frames={frames} "
+                f"skipped={skipped} lens_visible={self.is_visible()} "
                 f"elapsed_us={(time.perf_counter() - started) * 1e6:.1f}")
 
     def inspect_office_helpers(self, capture=True):
@@ -3990,6 +3996,9 @@ class TooltipHitThroughGuard:
             _log_tooltip(
                 f"HELPER_WINDOW overlap={overlap} above_lens={above} "
                 f"cursor_inside={contains_cursor} "
+                f"lens_visible={self.is_visible() and bool(user32.IsWindowVisible(host))} "
+                f"lens_rect=({host_rect.left},{host_rect.top},"
+                f"{host_rect.right},{host_rect.bottom}) "
                 f"cursor_chain={' > '.join(cursor_chain)} "
                 f"window={_tooltip_window_diag(hwnd)}")
         for hwnd in tuple(self.helper_window_state):
@@ -4010,6 +4019,9 @@ class TooltipHitThroughGuard:
             _log_tooltip(
                 f"HELPER_Z_ABOVE cursor=({point.x},{point.y}) "
                 f"target=0x{target:X} foreground=0x{foreground:X} "
+                f"lens_visible={self.is_visible() and bool(user32.IsWindowVisible(host))} "
+                f"lens_rect=({host_rect.left},{host_rect.top},"
+                f"{host_rect.right},{host_rect.bottom}) "
                 f"windows={' > '.join(z_windows) if z_windows else 'none'}")
         now = time.perf_counter()
         if (capture and (changed_helpers or z_changed) and
