@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log4"
+__version__ = "0.34.45-log5"
 
 import base64
 import ctypes
@@ -666,6 +666,20 @@ class TrayIcon:
 # ------------------------- LL 键盘钩子（热键兜底） -------------------------
 _LL_HOOK = None
 _ll_cb_ref = None
+_MOUSE_LL_HOOK = None
+_mouse_ll_cb_ref = None
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+_POINTER_BUTTON_EVENTS = {
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP}
+_POINTER_EVENT_NAMES = {
+    WM_LBUTTONDOWN: "LDOWN",
+    WM_LBUTTONUP: "LUP",
+    WM_RBUTTONDOWN: "RDOWN",
+    WM_RBUTTONUP: "RUP",
+}
 
 def install_ll_hook(on_key, on_alt=None):
     """WH_KEYBOARD_LL 全局键盘钩子：RegisterHotKey 不可用时兜底。
@@ -700,6 +714,25 @@ def install_ll_hook(on_key, on_alt=None):
     _LL_HOOK = user32.SetWindowsHookExW(13, ctypes.cast(_ll_cb_ref, ctypes.c_void_p),
                                         kernel32.GetModuleHandleW(None), 0)
     return bool(_LL_HOOK)
+
+
+def install_mouse_ll_hook(on_button):
+    """WH_MOUSE_LL：在 Office 接收点击之前先安排镜头抬升。"""
+    global _MOUSE_LL_HOOK, _mouse_ll_cb_ref
+
+    def _proc(code, wparam, lparam):
+        if code >= 0 and int(wparam) in _POINTER_BUTTON_EVENTS:
+            on_button(int(wparam))
+        return user32.CallNextHookEx(
+            _MOUSE_LL_HOOK, code, wparam, lparam)
+
+    _mouse_ll_cb_ref = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)(_proc)
+    _MOUSE_LL_HOOK = user32.SetWindowsHookExW(
+        14, ctypes.cast(_mouse_ll_cb_ref, ctypes.c_void_p),
+        kernel32.GetModuleHandleW(None), 0)
+    return bool(_MOUSE_LL_HOOK)
+
 
 class _PrintWindowCtx:
     """复用的 GDI 位图，供后台线程离屏渲染窗口或保存一帧重建结果。"""
@@ -3877,6 +3910,41 @@ class TooltipHitThroughGuard:
             self._forget_fallback(hwnd)
             self._restore_one(hwnd)
 
+    def raise_for_office_pointer(self, message):
+        """点击前先抬升；不依赖 Office/WPS 自绘菜单窗口或 WinEvent。"""
+        if not self.is_visible():
+            return False
+        point, cursor_target, cursor_text = _cursor_window_probe()
+        cursor_root = int(
+            user32.GetAncestor(cursor_target, GA_ROOT) or cursor_target)
+        target_probe = _window_probe(cursor_target, force_process=True)
+        root_probe = _window_probe(cursor_root, force_process=True)
+
+        def is_office(probe):
+            if probe is None:
+                return False
+            title_l = probe["title"].lower()
+            return (
+                probe["proc"] in _WORD_PROCESS_NAMES or
+                "microsoft word" in title_l or
+                "wps office" in title_l)
+
+        if not (is_office(target_probe) or is_office(root_probe)):
+            return False
+        host = int(self.get_host() or 0)
+        if not host:
+            return False
+        started = time.perf_counter()
+        result = bool(user32.SetWindowPos(
+            host, -1, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+        _log_dropdown(
+            f"POINTER {_POINTER_EVENT_NAMES.get(message, hex(message))} "
+            f"result={result} pos=({point.x},{point.y}) "
+            f"target={cursor_text} "
+            f"call_us={(time.perf_counter() - started) * 1_000_000:.1f}")
+        return result
+
     def fallback_raise_if_needed(self):
         """300ms 低频兜底：仅当已记录的 tooltip 仍实际压在镜头之上才调用。"""
         if not self.is_visible():
@@ -6159,6 +6227,10 @@ def main():
             recording_cursor, lambda: visible, get_host)
         tooltip_guard_ref["guard"] = tooltip_guard
         tooltip_guard.install()
+        if install_mouse_ll_hook(tooltip_guard.raise_for_office_pointer):
+            print("[dropdown] 鼠标点击快路径已启用", flush=True)
+        else:
+            print("[dropdown] 鼠标点击快路径安装失败", flush=True)
         msg = wt.MSG()
         try:
             while True:
@@ -6181,6 +6253,8 @@ def main():
                     user32.UnregisterHotKey(None, hotkey_id)
             if _LL_HOOK:
                 user32.UnhookWindowsHookEx(_LL_HOOK)
+            if _MOUSE_LL_HOOK:
+                user32.UnhookWindowsHookEx(_MOUSE_LL_HOOK)
             if tray:
                 tray.close()
 
