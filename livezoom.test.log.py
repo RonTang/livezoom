@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log9"
+__version__ = "0.34.45-log10"
 
 import base64
 import ctypes
@@ -94,8 +94,6 @@ user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
 user32.PrintWindow.restype = wt.BOOL
 user32.EnumWindows.argtypes = [ctypes.c_void_p, wt.LPARAM]
 user32.EnumWindows.restype = wt.BOOL
-user32.EnumChildWindows.argtypes = [wt.HWND, ctypes.c_void_p, wt.LPARAM]
-user32.EnumChildWindows.restype = wt.BOOL
 user32.IsIconic.argtypes = [wt.HWND]
 user32.IsIconic.restype = wt.BOOL
 user32.PaintDesktop.argtypes = [wt.HDC]
@@ -463,29 +461,6 @@ GA_ROOT = 2                    # GetAncestor：顶层根窗口
 HWND_TOP = 0                    # 同组内 Z 序第一
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOMOVE = 0x0004, 0x0010, 0x0001, 0x0002
 WS_EX_TOPMOST = 0x00000008
-
-GUI_INMENUMODE = 0x00000004
-GUI_SYSTEMMENUMODE = 0x00000008
-GUI_POPUPMENUMODE = 0x00000010
-
-
-class GUITHREADINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wt.DWORD),
-        ("flags", wt.DWORD),
-        ("hwndActive", wt.HWND),
-        ("hwndFocus", wt.HWND),
-        ("hwndCapture", wt.HWND),
-        ("hwndMenuOwner", wt.HWND),
-        ("hwndMoveSize", wt.HWND),
-        ("hwndCaret", wt.HWND),
-        ("rcCaret", wt.RECT),
-    ]
-
-
-user32.GetGUIThreadInfo.argtypes = [
-    wt.DWORD, ctypes.POINTER(GUITHREADINFO)]
-user32.GetGUIThreadInfo.restype = wt.BOOL
 
 # ------------------------- GDI 抓屏 -------------------------
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -930,57 +905,6 @@ def _cursor_window_probe():
     probe = _window_probe(target, force_process=True)
     description = _format_probe(probe) if probe is not None else "none"
     return point, target, description
-
-
-def _all_top_level_windows():
-    windows = []
-    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-
-    def collect(hwnd, _):
-        windows.append(int(hwnd or 0))
-        return True
-
-    callback = callback_type(collect)
-    user32.EnumWindows(callback, 0)
-    return windows
-
-
-def _all_child_windows(root):
-    windows = []
-    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-
-    def collect(hwnd, _):
-        windows.append(int(hwnd or 0))
-        return True
-
-    callback = callback_type(collect)
-    user32.EnumChildWindows(root, callback, 0)
-    return windows
-
-
-def _gui_thread_probe(hwnd):
-    pid = wt.DWORD()
-    thread_id = user32.GetWindowThreadProcessId(
-        hwnd, ctypes.byref(pid))
-    info = GUITHREADINFO()
-    info.cbSize = ctypes.sizeof(GUITHREADINFO)
-    if not thread_id or not user32.GetGUIThreadInfo(
-            thread_id, ctypes.byref(info)):
-        return f"hwnd=0x{int(hwnd or 0):X} tid={thread_id} unavailable"
-    modes = []
-    if info.flags & GUI_INMENUMODE:
-        modes.append("INMENU")
-    if info.flags & GUI_SYSTEMMENUMODE:
-        modes.append("SYSTEMMENU")
-    if info.flags & GUI_POPUPMENUMODE:
-        modes.append("POPUPMENU")
-    return (
-        f"hwnd=0x{int(hwnd or 0):X} tid={thread_id} flags=0x{info.flags:08X} "
-        f"modes={','.join(modes) if modes else 'none'} "
-        f"active=0x{int(info.hwndActive or 0):X} "
-        f"focus=0x{int(info.hwndFocus or 0):X} "
-        f"capture=0x{int(info.hwndCapture or 0):X} "
-        f"menu_owner=0x{int(info.hwndMenuOwner or 0):X}")
 
 
 def _is_lens_render_window_identity(hwnd):
@@ -3616,19 +3540,15 @@ class RecordingCursorGuard:
 
 
 class TooltipHitThroughGuard:
-    """tooltip 显示时立即抬升镜头，低频状态检查只处理仍在镜头之上的兜底。"""
-    FALLBACK_Z_LIMIT = 64
+    """tooltip 显示时立即抬升；Office 菜单由点击后的短时看门狗覆盖。"""
+    DEBUG_Z_LIMIT = 64
 
     def __init__(self, cursor_guard, is_visible, get_host):
         self.cursor_guard = cursor_guard
         self.is_visible = is_visible
         self.get_host = get_host
         self.modified = set()
-        self.fallback_tooltips = set()
-        self.fallback_lock = threading.Lock()
         self.probe_windows = {}
-        self.office_probe_until = 0.0
-        self.snapshot_signature = None
         self.click_watch_ready = threading.Event()
         self.click_watch_stop = threading.Event()
         self.click_watch_lock = threading.Lock()
@@ -3642,17 +3562,6 @@ class TooltipHitThroughGuard:
         self.menu_callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
             wt.DWORD, wt.DWORD)(self._on_menu_event)
-
-    def _remember_fallback(self, hwnd):
-        hwnd = int(hwnd or 0)
-        if not hwnd:
-            return
-        with self.fallback_lock:
-            self.fallback_tooltips.add(hwnd)
-
-    def _forget_fallback(self, hwnd):
-        with self.fallback_lock:
-            self.fallback_tooltips.discard(int(hwnd or 0))
 
     def _tooltip_overlaps_host(self, tooltip):
         tooltip_rect = wt.RECT()
@@ -3685,7 +3594,7 @@ class TooltipHitThroughGuard:
     def _tooltip_is_above_host(self, tooltip, host):
         """沿 GW_HWNDPREV 链只判断当前 tooltip 是否仍压在镜头上方。"""
         current = user32.GetWindow(host, GW_HWNDPREV)
-        for _ in range(self.FALLBACK_Z_LIMIT):
+        for _ in range(self.DEBUG_Z_LIMIT):
             if not current:
                 return False
             if int(current) == int(tooltip):
@@ -3802,158 +3711,14 @@ class TooltipHitThroughGuard:
             f"overlap={overlap} above_host={above} "
             f"lens_rect={host_rect_text}")
 
-    def _windows_above_host(self, host):
-        above = []
-        current = user32.GetWindow(host, GW_HWNDPREV)
-        for _ in range(self.FALLBACK_Z_LIMIT):
-            if not current:
-                break
-            current_value = int(current)
-            if user32.IsWindowVisible(current_value):
-                above.append(current_value)
-            current = user32.GetWindow(current, GW_HWNDPREV)
-        return above
-
-    def log_office_menu_snapshot(self):
-        """无 SHOW/菜单事件时，低频抓取 Word/WPS 实际窗口和镜头上方窗口。"""
-        if not self.is_visible():
-            return
-        now = time.perf_counter()
-        foreground = int(user32.GetForegroundWindow() or 0)
-        foreground_probe = (
-            _window_probe(foreground, force_process=True)
-            if foreground else None)
-        point, cursor_target, cursor_text = _cursor_window_probe()
-        cursor_root = int(
-            user32.GetAncestor(cursor_target, GA_ROOT) or cursor_target)
-        cursor_root_probe = (
-            _window_probe(cursor_root, force_process=True)
-            if cursor_root else None)
-
-        def is_office(probe):
-            if probe is None:
-                return False
-            title_l = probe["title"].lower()
-            return (
-                probe["proc"] in _WORD_PROCESS_NAMES or
-                "microsoft word" in title_l or
-                "wps office" in title_l)
-
-        if is_office(foreground_probe) or is_office(cursor_root_probe):
-            self.office_probe_until = now + 3.0
-        if now > self.office_probe_until:
-            return
-
-        host = int(self.get_host() or 0)
-        if not host:
-            return
-        host_rect = wt.RECT()
-        if not user32.GetWindowRect(host, ctypes.byref(host_rect)):
-            return
-        host_rect_text = (
-            f"({host_rect.left},{host_rect.top},"
-            f"{host_rect.right},{host_rect.bottom})")
-        above = self._windows_above_host(host)
-        above_set = set(above)
-        windows = []
-        office_hwnds = set()
-        if is_office(foreground_probe):
-            office_hwnds.add(foreground)
-        if is_office(cursor_root_probe):
-            office_hwnds.add(cursor_root)
-        for hwnd in _all_top_level_windows():
-            if not hwnd or hwnd == host:
-                continue
-            probe = _window_probe(hwnd, force_process=hwnd in above_set)
-            if probe is None or not probe["visible"]:
-                continue
-            class_l = probe["class"].lower()
-            if (class_l.startswith("livezoom_") or
-                    class_l.startswith("pyminiwebviewframeless_") or
-                    class_l == "livezoom_tray_v1"):
-                continue
-            is_office_window = (
-                probe["proc"] in _WORD_PROCESS_NAMES or
-                "microsoft word" in probe["title"].lower() or
-                "wps office" in probe["title"].lower())
-            looks_popup = any(
-                hint in class_l or hint in probe["title"].lower()
-                for hint in _POPUP_CLASS_HINTS)
-            left, top, right, bottom = probe["rect"]
-            overlap = not (
-                right <= host_rect.left or left >= host_rect.right or
-                bottom <= host_rect.top or top >= host_rect.bottom)
-            above_host = hwnd in above_set
-            if not (is_office_window or looks_popup or above_host):
-                continue
-            if is_office_window:
-                office_hwnds.add(hwnd)
-            windows.append(
-                f"[{_format_probe(probe)} overlap={overlap} "
-                f"above_host={above_host}]")
-            if is_office_window:
-                for child in _all_child_windows(hwnd):
-                    child_probe = _window_probe(
-                        child, force_process=True)
-                    if (child_probe is None or
-                            not child_probe["visible"]):
-                        continue
-                    child_class_l = child_probe["class"].lower()
-                    if child_class_l.startswith("livezoom_"):
-                        continue
-                    child_left, child_top, child_right, child_bottom = (
-                        child_probe["rect"])
-                    child_overlap = not (
-                        child_right <= host_rect.left or
-                        child_left >= host_rect.right or
-                        child_bottom <= host_rect.top or
-                        child_top >= host_rect.bottom)
-                    child_popup = any(
-                        hint in child_class_l or
-                        hint in child_probe["title"].lower()
-                        for hint in _POPUP_CLASS_HINTS)
-                    if not (child_overlap or child_popup):
-                        continue
-                    windows.append(
-                        f"[CHILD {_format_probe(child_probe)} "
-                        f"overlap={child_overlap}]")
-        windows.sort()
-        gui_states = [
-            _gui_thread_probe(hwnd) for hwnd in sorted(office_hwnds)]
-        signature = (
-            foreground,
-            cursor_target,
-            cursor_root,
-            tuple(windows),
-            tuple(gui_states),
-        )
-        if signature == self.snapshot_signature:
-            return
-        self.snapshot_signature = signature
-        foreground_text = (
-            _format_probe(foreground_probe)
-            if foreground_probe is not None else "none")
-        root_text = (
-            _format_probe(cursor_root_probe)
-            if cursor_root_probe is not None else "none")
-        _log_dropdown(
-            f"SNAPSHOT foreground={foreground_text} "
-            f"cursor=({point.x},{point.y}) cursor_target={cursor_text} "
-            f"cursor_root={root_text} lens_rect={host_rect_text} "
-            f"above={' | '.join(f'0x{hwnd:X}' for hwnd in above)} "
-            f"windows={' || '.join(windows) if windows else 'none'} "
-            f"gui={' || '.join(gui_states) if gui_states else 'none'}")
-
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         self._log_probe_event(event, hwnd, _object, _child)
         if event == 0x8001:  # DESTROY：只清理登记，不访问已销毁窗口样式。
-            self._forget_fallback(hwnd)
             self.modified.discard(hwnd)
             return
         if not _is_tooltip_window(hwnd):
             return
         if event == 0x8002:  # SHOW
-            self._remember_fallback(hwnd)
             overlap = self.is_visible() and self._tooltip_overlaps_host(hwnd)
             fast_result = None
             fast_started = time.perf_counter()
@@ -3968,7 +3733,6 @@ class TooltipHitThroughGuard:
             if self.cursor_guard.roles_transparent:
                 self._make_hit_through(hwnd)
         elif event == 0x8003:  # HIDE
-            self._forget_fallback(hwnd)
             self._restore_one(hwnd)
 
     def raise_for_office_pointer(self, message):
@@ -4037,37 +3801,6 @@ class TooltipHitThroughGuard:
                     f"CLICK WATCH done calls={calls} "
                     f"successes={successes} max_us={max_us:.1f}")
 
-    def fallback_raise_if_needed(self):
-        """300ms 低频兜底：仅当已记录的 tooltip 仍实际压在镜头之上才调用。"""
-        if not self.is_visible():
-            return False
-        with self.fallback_lock:
-            if not self.fallback_tooltips:
-                return False
-            pending = tuple(self.fallback_tooltips)
-        host = int(self.get_host() or 0)
-        if not host:
-            return False
-        started = time.perf_counter()
-        for tooltip in pending:
-            if (not user32.IsWindowVisible(tooltip) or
-                    not _is_tooltip_window(tooltip)):
-                self._forget_fallback(tooltip)
-                continue
-            if (not self._tooltip_overlaps_host(tooltip) or
-                    not self._tooltip_is_above_host(tooltip, host)):
-                continue
-            result = self._raise_host_topmost()
-            _log_dropdown(
-                f"FALLBACK RISE hwnd=0x{tooltip:X} result={result} "
-                f"checked={len(pending)} "
-                f"call_us={(time.perf_counter() - started) * 1_000_000:.1f}")
-            return result
-        _log_dropdown(
-            f"FALLBACK skip checked={len(pending)} "
-            f"call_us={(time.perf_counter() - started) * 1_000_000:.1f}")
-        return False
-
     def install(self):
         self.click_watch_thread = threading.Thread(
             target=self._click_watch_loop, daemon=True)
@@ -4091,8 +3824,6 @@ class TooltipHitThroughGuard:
             self.click_watch_thread = None
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
-        with self.fallback_lock:
-            self.fallback_tooltips.clear()
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
@@ -5656,7 +5387,6 @@ def main():
     click_through = True
     render_click_through_hwnds = set()
     lens_render_hwnds = set()
-    tooltip_guard_ref = {"guard": None}
     last_render_click_through_sync = 0.0
     frame_id = 0
     inflight = 0
@@ -6152,10 +5882,6 @@ def main():
                         and not user32.IsWindowVisible(get_host())):
                     print("[lens-wd] 窗口异常不可见，强制恢复", flush=True)
                     user32.ShowWindow(get_host(), 4)
-                guard = tooltip_guard_ref["guard"]
-                if guard is not None:
-                    guard.fallback_raise_if_needed()
-                    guard.log_office_menu_snapshot()
             except Exception:
                 traceback.print_exc()
             time.sleep(0.3)
@@ -6323,7 +6049,6 @@ def main():
         # 提示创建后立即把镜头盖回上方；state_loop 只处理仍未盖住的异常情况。
         tooltip_guard = TooltipHitThroughGuard(
             recording_cursor, lambda: visible, get_host)
-        tooltip_guard_ref["guard"] = tooltip_guard
         tooltip_guard.install()
         if install_mouse_ll_hook(tooltip_guard.raise_for_office_pointer):
             print("[dropdown] 鼠标点击快路径已启用", flush=True)
@@ -6344,7 +6069,6 @@ def main():
                 user32.TranslateMessage(ctypes.byref(msg))  # 托盘窗口消息需要分发
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
-            tooltip_guard_ref["guard"] = None
             tooltip_guard.close()
             for vk, hotkey_id in ((VK_H, HOTKEY_TOGGLE), (VK_M, HOTKEY_WAKE)):
                 if registered[vk]:
