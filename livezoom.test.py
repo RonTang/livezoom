@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.47"
+__version__ = "0.34.48"
 
 import base64
 import ctypes
@@ -980,6 +980,23 @@ def _tooltip_event_candidate(hwnd):
     return _process_exe_name(root_pid.value) in _OFFICE_PROCESS_NAMES
 
 
+def _is_tooltip_capture_overlay(hwnd):
+    """可从 Magnification 背景中排除的小型 tooltip/弹层，不包含 Office 主窗口。"""
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return False
+    if _is_tooltip_window(hwnd):
+        return True
+    class_name = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    class_l = class_name.value.lower()
+    if class_name.value == "_WwP":
+        return True
+    return any(hint in class_l for hint in (
+        "tooltip", "tool tip", "toolsavebits", "qtiplabel",
+        "dropshadow", "drop shadow"))
+
+
 def _cursor_target_info():
     point = wt.POINT()
     if not user32.GetCursorPos(ctypes.byref(point)):
@@ -1049,10 +1066,12 @@ def _lens_exclusion_list(host, rect, extra_hwnds=(), known_render_hwnds=()):
 
 class _MagnificationCapture:
     """全透明离屏 Magnification 控件，返回排除镜头后的 DWM 合成背景。"""
-    def __init__(self, get_host, get_proxy=None, get_render_hwnds=None):
+    def __init__(self, get_host, get_proxy=None, get_render_hwnds=None,
+                 get_overlay_hwnds=None):
         self.get_host = get_host
         self.get_proxy = get_proxy
         self.get_render_hwnds = get_render_hwnds
+        self.get_overlay_hwnds = get_overlay_hwnds
         self.ok = False
         self.host = self.mag = None
         self._callback = _MAG_CALLBACK(self._on_frame)
@@ -1131,8 +1150,10 @@ class _MagnificationCapture:
         user32.SetWindowPos(self.mag, None, 0, 0, w, h, flags)
         proxy = self.get_proxy() if self.get_proxy is not None else None
         known = self.get_render_hwnds() if self.get_render_hwnds is not None else ()
+        overlays = (self.get_overlay_hwnds()
+                    if self.get_overlay_hwnds is not None else ())
         excluded = _lens_exclusion_list(
-            self.get_host(), rect, (proxy,), known)
+            self.get_host(), rect, (proxy, *overlays), known)
         excluded.append(self.host)
         hwnds = (wt.HWND * len(excluded))(*excluded)
         if not (_mag.MagSetWindowFilterList(self.mag, 0, len(excluded), hwnds)
@@ -1167,7 +1188,7 @@ class AsyncWindowFilter:
     """后台发布 DWM 合成背景；Magnification 运行时、滤镜和指针切换均由本线程管理。"""
     def __init__(self, get_host, is_running, is_recordable, cursor_hide_request, cursor_event,
                  get_proxy=None, cursor_show_event=None, cursor_hide_event=None,
-                 get_render_hwnds=None):
+                 get_render_hwnds=None, get_overlay_hwnds=None):
         self.get_host = get_host
         self.is_running = is_running
         self.is_recordable = is_recordable
@@ -1177,6 +1198,7 @@ class AsyncWindowFilter:
         self.cursor_hide_event = cursor_hide_event
         self.get_proxy = get_proxy
         self.get_render_hwnds = get_render_hwnds
+        self.get_overlay_hwnds = get_overlay_hwnds
         self.fast = False
         self._lock = threading.Lock()
         self._front = None
@@ -1245,7 +1267,8 @@ class AsyncWindowFilter:
         back_index = 0
         announced = False
         mag = _MagnificationCapture(
-            self.get_host, self.get_proxy, self.get_render_hwnds)
+            self.get_host, self.get_proxy, self.get_render_hwnds,
+            self.get_overlay_hwnds)
         mag_checked = False
         self._mag_initialized = bool(_mag.MagInitialize())
         if not self._mag_initialized:
@@ -1331,9 +1354,12 @@ class AsyncWindowFilter:
         proxy = self.get_proxy() if self.get_proxy is not None else None
         known = (self.get_render_hwnds()
                  if self.get_render_hwnds is not None else ())
+        overlays = set(self.get_overlay_hwnds()
+                       if self.get_overlay_hwnds is not None else ())
         callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
         def collect(window_hwnd, _):
             if (window_hwnd != host and window_hwnd != proxy and window_hwnd != shell
+                    and window_hwnd not in overlays
                     and user32.IsWindowVisible(window_hwnd)
                     and not user32.IsIconic(window_hwnd)
                     and not _is_cloaked_window(window_hwnd)
@@ -3670,6 +3696,8 @@ class TooltipHitThroughGuard:
         self.tooltip_log_lock = threading.Lock()
         self.tooltip_log_last = {}
         self.tooltip_log_suppressed = {}
+        self.capture_overlay_lock = threading.Lock()
+        self.capture_overlays = set()
         self.hook = None
         self.office_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3697,6 +3725,38 @@ class TooltipHitThroughGuard:
                     self.tooltip_log_suppressed.pop(stale_key, None)
         suffix = f" suppressed={suppressed}" if suppressed else ""
         _log_tooltip(f"{message}{suffix}")
+
+    def _set_capture_overlay(self, hwnd, active):
+        hwnd = int(hwnd or 0)
+        if not hwnd:
+            return
+        keep = bool(
+            active and _is_tooltip_capture_overlay(hwnd) and
+            user32.IsWindowVisible(hwnd))
+        with self.capture_overlay_lock:
+            changed = (hwnd in self.capture_overlays) != keep
+            if keep:
+                self.capture_overlays.add(hwnd)
+            else:
+                self.capture_overlays.discard(hwnd)
+        if changed:
+            self._log_tooltip_event(
+                ("capture_overlay", hwnd, keep),
+                f"CAPTURE_EXCLUDE active={keep} "
+                f"window={_tooltip_window_diag(hwnd)}")
+
+    def overlay_hwnds(self):
+        with self.capture_overlay_lock:
+            pending = tuple(self.capture_overlays)
+        stale = []
+        for hwnd in pending:
+            if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+                stale.append(hwnd)
+        if stale:
+            with self.capture_overlay_lock:
+                for hwnd in stale:
+                    self.capture_overlays.discard(hwnd)
+        return tuple(hwnd for hwnd in pending if hwnd not in stale)
 
     def _remember_fallback(self, hwnd):
         hwnd = int(hwnd or 0)
@@ -3849,6 +3909,8 @@ class TooltipHitThroughGuard:
         is_word = _window_is_word(hwnd_value) or _window_is_word(root)
         if not (_window_is_office(hwnd_value) or _window_is_office(root)):
             return
+        self._set_capture_overlay(hwnd_value, True)
+        self._set_capture_overlay(root, True)
         point = wt.POINT()
         user32.GetCursorPos(ctypes.byref(point))
         cursor_target = int(user32.WindowFromPoint(point) or 0)
@@ -3899,6 +3961,7 @@ class TooltipHitThroughGuard:
 
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         if event == 0x8001:  # DESTROY：只清理登记，不访问已销毁窗口样式。
+            self._set_capture_overlay(hwnd, False)
             self._forget_fallback(hwnd)
             self.modified.discard(hwnd)
             return
@@ -3914,6 +3977,7 @@ class TooltipHitThroughGuard:
             self._tooltip_is_above_host(hwnd_value, host))
         action = None
         if event == 0x8002:  # SHOW
+            self._set_capture_overlay(hwnd_value, True)
             if recognized:
                 self._remember_fallback(hwnd_value)
                 if overlap:
@@ -3921,6 +3985,7 @@ class TooltipHitThroughGuard:
                 if self.cursor_guard.roles_transparent:
                     self._make_hit_through(hwnd_value)
         elif event == 0x8003:  # HIDE
+            self._set_capture_overlay(hwnd_value, False)
             if recognized:
                 self._forget_fallback(hwnd_value)
                 self._restore_one(hwnd_value)
@@ -3936,6 +4001,7 @@ class TooltipHitThroughGuard:
             ("tooltip", event, hwnd_value, recognized, overlap,
              above_before, above_after, action),
             f"TOOLTIP {event_name} recognized={recognized} "
+            f"capture_overlay={_is_tooltip_capture_overlay(hwnd_value)} "
             f"overlap={overlap} above_before={above_before} "
             f"action={action} above_after={above_after} "
             f"window={_tooltip_window_diag(hwnd_value)} "
@@ -3997,6 +4063,8 @@ class TooltipHitThroughGuard:
             self._restore_one(hwnd)
         with self.fallback_lock:
             self.fallback_tooltips.clear()
+        with self.capture_overlay_lock:
+            self.capture_overlays.clear()
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
@@ -5678,7 +5746,10 @@ def main():
         get_proxy=lambda: recording_cursor.hwnd,
         cursor_show_event=cursor_show_event,
         cursor_hide_event=cursor_hide_event,
-        get_render_hwnds=lambda: lens_render_hwnds)
+        get_render_hwnds=lambda: lens_render_hwnds,
+        get_overlay_hwnds=lambda: (
+            tooltip_guard_ref["guard"].overlay_hwnds()
+            if tooltip_guard_ref["guard"] is not None else ()))
 
     def set_lens_visible(on):
         user32.ShowWindow(get_host(), 4 if on else 0)   # SW_SHOWNOACTIVATE / SW_HIDE
