@@ -107,8 +107,6 @@ user32.MonitorFromPoint.restype = wt.HANDLE
 user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
 user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-user32.ShowWindowAsync.argtypes = [wt.HWND, ctypes.c_int]
-user32.ShowWindowAsync.restype = wt.BOOL
 user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, wt.UINT]
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
@@ -426,7 +424,7 @@ RECORDING_CURSOR_KEY = r"Control Panel\Cursors"
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x0001, 0x0002, 0x4000
 VK_H, VK_M = 0x48, 0x4D
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
-GW_HWNDFIRST = 0               # 同类型窗口中 Z 序最高的窗口
+GW_HWNDPREV = 3                # Z 序中紧邻当前窗口上方的窗口
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOMOVE = 0x0004, 0x0010, 0x0001, 0x0002
 
 # ------------------------- GDI 抓屏 -------------------------
@@ -734,53 +732,9 @@ def _is_cloaked_window(hwnd):
 def _is_tooltip_window(hwnd):
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
-    return class_name.value in ("tooltips_class32", "MicrosoftWindowsTooltip")
-
-
-def _tooltip_process_name(hwnd):
-    pid = wt.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    proc = kernel32.OpenProcess(0x1000, False, pid.value)
-    if not proc:
-        return ""
-    try:
-        name = (wt.WCHAR * 260)()
-        size = wt.DWORD(260)
-        if not kernel32.QueryFullProcessImageNameW(proc, 0, name, ctypes.byref(size)):
-            return ""
-        return name.value.rsplit("\\", 1)[-1].lower()
-    finally:
-        kernel32.CloseHandle(proc)
-
-
-def _tooltip_covers_cursor(hwnd):
-    rect = wt.RECT()
-    point = wt.POINT()
-    if not (user32.GetWindowRect(hwnd, ctypes.byref(rect)) and
-            user32.GetCursorPos(ctypes.byref(point))):
-        return False
-    return rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom
-
-
-def _tooltip_overlaps_window(hwnd):
-    rect = wt.RECT()
-    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-        return False
-    overlapping = False
-    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-    def collect(tooltip, _):
-        nonlocal overlapping
-        if user32.IsWindowVisible(tooltip) and _is_tooltip_window(tooltip):
-            tip_rect = wt.RECT()
-            if user32.GetWindowRect(tooltip, ctypes.byref(tip_rect)) and not (
-                    tip_rect.right <= rect.left or tip_rect.left >= rect.right or
-                    tip_rect.bottom <= rect.top or tip_rect.top >= rect.bottom):
-                overlapping = True
-                return False
-        return True
-    cb = callback_type(collect)
-    user32.EnumWindows(cb, 0)
-    return overlapping
+    return class_name.value in (
+        "tooltips_class32", "MicrosoftWindowsTooltip", "Net UI Tool Window",
+        "Qt5QWindowToolTipSaveBits")
 
 
 def _is_lens_render_window_identity(hwnd):
@@ -3416,21 +3370,60 @@ class RecordingCursorGuard:
 
 
 class TooltipHitThroughGuard:
-    """通用 tooltip 沿用 v0.9.1；记事本自命中 tooltip 穿透后恢复视觉一次。"""
+    """tooltip 显示时立即抬升镜头，低频状态检查只处理仍在镜头之上的兜底。"""
+    FALLBACK_Z_LIMIT = 64
+
     def __init__(self, cursor_guard, is_visible, get_host):
         self.cursor_guard = cursor_guard
         self.is_visible = is_visible
         self.get_host = get_host
         self.modified = set()
-        self.suppressed = set()
-        self.visual_rearmed = set()
-        self.expected_hides = set()
+        self.fallback_tooltips = set()
+        self.fallback_lock = threading.Lock()
         self.hook = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
             wt.DWORD, wt.DWORD)(self._on_event)
 
+    def _remember_fallback(self, hwnd):
+        hwnd = int(hwnd or 0)
+        if not hwnd:
+            return
+        with self.fallback_lock:
+            self.fallback_tooltips.add(hwnd)
+
+    def _forget_fallback(self, hwnd):
+        with self.fallback_lock:
+            self.fallback_tooltips.discard(int(hwnd or 0))
+
+    def _tooltip_overlaps_host(self, tooltip):
+        tooltip_rect = wt.RECT()
+        host_rect = wt.RECT()
+        return bool(
+            user32.GetWindowRect(tooltip, ctypes.byref(tooltip_rect)) and
+            user32.GetWindowRect(self.get_host(), ctypes.byref(host_rect)) and
+            not (
+                tooltip_rect.right <= host_rect.left or
+                tooltip_rect.left >= host_rect.right or
+                tooltip_rect.bottom <= host_rect.top or
+                tooltip_rect.top >= host_rect.bottom))
+
+    def _tooltip_is_above_host(self, tooltip, host):
+        """沿 GW_HWNDPREV 链只判断当前 tooltip 是否仍压在镜头上方。"""
+        current = user32.GetWindow(host, GW_HWNDPREV)
+        for _ in range(self.FALLBACK_Z_LIMIT):
+            if not current:
+                return False
+            if int(current) == int(tooltip):
+                return True
+            current = user32.GetWindow(current, GW_HWNDPREV)
+        return False
+
     def _make_hit_through(self, hwnd):
+        class_name = (wt.WCHAR * 256)()
+        user32.GetClassNameW(hwnd, class_name, len(class_name))
+        if class_name.value.startswith("Qt5QWindowToolTip"):
+            return
         if hwnd in self.modified:
             return
         ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
@@ -3460,82 +3453,48 @@ class TooltipHitThroughGuard:
                 _log_cursor(f"tooltip 样式恢复失败 hwnd=0x{int(hwnd or 0):X}: {exc}")
         self.modified.discard(hwnd)
 
-    def _request_notepad_hide(self, hwnd):
-        """登记本次主动 HIDE，避免回调把它误作记事本自然关闭。"""
-        was_visible = bool(user32.IsWindowVisible(hwnd))
-        if was_visible:
-            self.expected_hides.add(hwnd)
-        if not user32.ShowWindowAsync(hwnd, 0):
-            self.expected_hides.discard(hwnd)
-            _log_cursor(f"记事本 tooltip 异步隐藏失败 hwnd=0x{int(hwnd or 0):X}")
-
-    def _suppress_notepad_self_hit(self, hwnd, event_name):
-        """只抑制已覆盖热点的记事本 tooltip；正常偏移的记事本 tooltip 不受影响。"""
-        if (not self.cursor_guard.roles_transparent or
-                _tooltip_process_name(hwnd) != "notepad.exe" or
-                not _tooltip_covers_cursor(hwnd)):
-            return False
-        self.suppressed.add(hwnd)
-        # 先避开首次自命中；视觉恢复只在穿透样式确认生效后执行。
-        self._request_notepad_hide(hwnd)
-        _log_cursor(f"记事本 tooltip 定向抑制[{event_name}] hwnd=0x{int(hwnd or 0):X}")
-        return True
-
-    def _rearm_notepad_visual(self, hwnd):
-        """同一 HWND 至多恢复一次；失败时保持隐藏，不退回自命中循环。"""
-        if hwnd in self.visual_rearmed:
-            return
-        # 必须先登记：样式写入和恢复显示引起的同步 SHOW 重入不得重复执行。
-        self.visual_rearmed.add(hwnd)
-        self._make_hit_through(hwnd)
-        actual = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
-        if not actual & WS_EX_TRANSPARENT:
-            _log_cursor(f"记事本 tooltip 穿透未确认，保持隐藏 hwnd=0x{int(hwnd or 0):X} "
-                        f"after=0x{actual:08X}")
-            return
-        if user32.ShowWindowAsync(hwnd, 4):  # SW_SHOWNOACTIVATE
-            _log_cursor(f"记事本 tooltip 穿透后恢复视觉 hwnd=0x{int(hwnd or 0):X}")
-        else:
-            _log_cursor(f"记事本 tooltip 恢复视觉失败，保持隐藏 hwnd=0x{int(hwnd or 0):X}")
-
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         if event == 0x8001:  # DESTROY：只清理登记，不访问已销毁窗口样式。
-            self.suppressed.discard(hwnd)
-            self.visual_rearmed.discard(hwnd)
-            self.expected_hides.discard(hwnd)
+            self._forget_fallback(hwnd)
             self.modified.discard(hwnd)
             return
         if not _is_tooltip_window(hwnd):
             return
-        if event == 0x8000:  # CREATE：仅记事本自命中路径进入定向实验。
-            self._suppress_notepad_self_hit(hwnd, "CREATE")
-            return
         if event == 0x8002:  # SHOW
-            if hwnd in self.visual_rearmed:
-                # 恢复显示的 SHOW 重入直接放行；若穿透丢失则继续隐藏。
-                actual = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
-                if not actual & WS_EX_TRANSPARENT:
-                    self._request_notepad_hide(hwnd)
-                return
-            if hwnd in self.suppressed:
-                # CREATE 的主动 HIDE 可能晚于 SHOW 到达；必须保留登记至对应 HIDE。
-                self._rearm_notepad_visual(hwnd)
-                return
-            if self._suppress_notepad_self_hit(hwnd, "SHOW"):
-                self._rearm_notepad_visual(hwnd)
-                return
+            self._remember_fallback(hwnd)
+            if self.is_visible() and self._tooltip_overlaps_host(hwnd):
+                user32.SetWindowPos(
+                    self.get_host(), -1, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
             if self.cursor_guard.roles_transparent:
                 self._make_hit_through(hwnd)
-            if self.is_visible() and _tooltip_overlaps_window(self.get_host()):
-                user32.SetWindowPos(self.get_host(), -1, 0, 0, 0, 0,
-                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
         elif event == 0x8003:  # HIDE
-            if hwnd in self.expected_hides:
-                self.expected_hides.discard(hwnd)
-                return
-            self.suppressed.discard(hwnd)
-            self.visual_rearmed.discard(hwnd)
+            self._forget_fallback(hwnd)
             self._restore_one(hwnd)
+
+    def fallback_raise_if_needed(self):
+        """300ms 低频兜底：仅当已记录的 tooltip 仍实际压在镜头之上才调用。"""
+        if not self.is_visible():
+            return False
+        with self.fallback_lock:
+            if not self.fallback_tooltips:
+                return False
+            pending = tuple(self.fallback_tooltips)
+        host = int(self.get_host() or 0)
+        if not host:
+            return False
+        for tooltip in pending:
+            if (not user32.IsWindowVisible(tooltip) or
+                    not _is_tooltip_window(tooltip)):
+                self._forget_fallback(tooltip)
+                continue
+            if (not self._tooltip_overlaps_host(tooltip) or
+                    not self._tooltip_is_above_host(tooltip, host)):
+                continue
+            return bool(user32.SetWindowPos(
+                host, -1, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+        return False
 
     def install(self):
         self.hook = user32.SetWinEventHook(
@@ -3547,9 +3506,8 @@ class TooltipHitThroughGuard:
     def close(self):
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
-        self.suppressed.clear()
-        self.visual_rearmed.clear()
-        self.expected_hides.clear()
+        with self.fallback_lock:
+            self.fallback_tooltips.clear()
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
@@ -5110,6 +5068,7 @@ def main():
     click_through = True
     render_click_through_hwnds = set()
     lens_render_hwnds = set()
+    tooltip_guard_ref = {"guard": None}
     last_render_click_through_sync = 0.0
     frame_id = 0
     inflight = 0
@@ -5603,11 +5562,9 @@ def main():
                         and not user32.IsWindowVisible(get_host())):
                     print("[lens-wd] 窗口异常不可见，强制恢复", flush=True)
                     user32.ShowWindow(get_host(), 4)
-                # 被其他同级置顶窗口压盖时重申：GW_HWNDFIRST 返回置顶组 Z 序第一的实际句柄。
-                # HWND_TOPMOST(-1) 只是 SetWindowPos 的特殊参数，不是 GetWindow 的返回值。
-                if user32.GetWindow(get_host(), GW_HWNDFIRST) != get_host():
-                    user32.SetWindowPos(get_host(), -1, 0, 0, 0, 0,
-                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                guard = tooltip_guard_ref["guard"]
+                if guard is not None:
+                    guard.fallback_raise_if_needed()
             except Exception:
                 traceback.print_exc()
             time.sleep(0.3)
@@ -5772,9 +5729,10 @@ def main():
                 print("[hotkey] LL 钩子已安装（含拖动键即时穿透切换）", flush=True)
             else:
                 print("[hotkey] LL 钩子安装失败，已注册热键与托盘仍可用", flush=True)
-        # 提示创建后立即把镜头盖回上方；不等 state_loop 的 0.3s 周期检查。
+        # 提示创建后立即把镜头盖回上方；state_loop 只处理仍未盖住的异常情况。
         tooltip_guard = TooltipHitThroughGuard(
             recording_cursor, lambda: visible, get_host)
+        tooltip_guard_ref["guard"] = tooltip_guard
         tooltip_guard.install()
         msg = wt.MSG()
         try:
@@ -5791,6 +5749,7 @@ def main():
                 user32.TranslateMessage(ctypes.byref(msg))  # 托盘窗口消息需要分发
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            tooltip_guard_ref["guard"] = None
             tooltip_guard.close()
             for vk, hotkey_id in ((VK_H, HOTKEY_TOGGLE), (VK_M, HOTKEY_WAKE)):
                 if registered[vk]:
