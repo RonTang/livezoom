@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log8"
+__version__ = "0.34.45-log9"
 
 import base64
 import ctypes
@@ -3629,6 +3629,11 @@ class TooltipHitThroughGuard:
         self.probe_windows = {}
         self.office_probe_until = 0.0
         self.snapshot_signature = None
+        self.click_watch_ready = threading.Event()
+        self.click_watch_stop = threading.Event()
+        self.click_watch_lock = threading.Lock()
+        self.click_watch_until = 0.0
+        self.click_watch_thread = None
         self.hook = None
         self.menu_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3661,15 +3666,20 @@ class TooltipHitThroughGuard:
                 tooltip_rect.bottom <= host_rect.top or
                 tooltip_rect.top >= host_rect.bottom))
 
-    def _raise_host(self):
+    def _raise_host_topmost(self):
         host = int(self.get_host() or 0)
         if not host:
             return False
-        ex_style = (
-            user32.GetWindowLongPtrW(host, GWL_EXSTYLE) & 0xFFFFFFFF)
-        insert_after = HWND_TOP if ex_style & WS_EX_TOPMOST else -1
         return bool(user32.SetWindowPos(
-            host, insert_after, 0, 0, 0, 0,
+            host, -1, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+
+    def _raise_host_above_peer(self):
+        host = int(self.get_host() or 0)
+        if not host:
+            return False
+        return bool(user32.SetWindowPos(
+            host, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
 
     def _tooltip_is_above_host(self, tooltip, host):
@@ -3948,7 +3958,7 @@ class TooltipHitThroughGuard:
             fast_result = None
             fast_started = time.perf_counter()
             if overlap:
-                fast_result = self._raise_host()
+                fast_result = self._raise_host_topmost()
             fast_us = (time.perf_counter() - fast_started) * 1_000_000
             host = int(self.get_host() or 0)
             _log_dropdown(
@@ -3986,13 +3996,46 @@ class TooltipHitThroughGuard:
         if not host:
             return False
         started = time.perf_counter()
-        result = self._raise_host()
+        result = self._raise_host_above_peer()
+        self._arm_click_watch()
         _log_dropdown(
             f"POINTER {_POINTER_EVENT_NAMES.get(message, hex(message))} "
             f"result={result} pos=({point.x},{point.y}) "
             f"target={cursor_text} "
             f"call_us={(time.perf_counter() - started) * 1_000_000:.1f}")
         return result
+
+    def _arm_click_watch(self):
+        with self.click_watch_lock:
+            self.click_watch_until = time.perf_counter() + 0.200
+        self.click_watch_ready.set()
+
+    def _click_watch_loop(self):
+        while not self.click_watch_stop.is_set():
+            if not self.click_watch_ready.wait(0.5):
+                continue
+            self.click_watch_ready.clear()
+            calls = 0
+            successes = 0
+            max_us = 0.0
+            while not self.click_watch_stop.is_set():
+                with self.click_watch_lock:
+                    deadline = self.click_watch_until
+                now = time.perf_counter()
+                if now >= deadline:
+                    break
+                if self.is_visible():
+                    started = time.perf_counter()
+                    successes += int(self._raise_host_above_peer())
+                    calls += 1
+                    max_us = max(
+                        max_us, (time.perf_counter() - started) * 1_000_000)
+                self.click_watch_stop.wait(
+                    min(0.008, max(0.0, deadline - now)))
+            if calls:
+                _log_dropdown(
+                    f"CLICK WATCH done calls={calls} "
+                    f"successes={successes} max_us={max_us:.1f}")
 
     def fallback_raise_if_needed(self):
         """300ms 低频兜底：仅当已记录的 tooltip 仍实际压在镜头之上才调用。"""
@@ -4014,7 +4057,7 @@ class TooltipHitThroughGuard:
             if (not self._tooltip_overlaps_host(tooltip) or
                     not self._tooltip_is_above_host(tooltip, host)):
                 continue
-            result = self._raise_host()
+            result = self._raise_host_topmost()
             _log_dropdown(
                 f"FALLBACK RISE hwnd=0x{tooltip:X} result={result} "
                 f"checked={len(pending)} "
@@ -4026,6 +4069,9 @@ class TooltipHitThroughGuard:
         return False
 
     def install(self):
+        self.click_watch_thread = threading.Thread(
+            target=self._click_watch_loop, daemon=True)
+        self.click_watch_thread.start()
         self.hook = user32.SetWinEventHook(
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
         self.menu_hook = user32.SetWinEventHook(
@@ -4038,6 +4084,11 @@ class TooltipHitThroughGuard:
         return bool(self.hook and self.menu_hook)
 
     def close(self):
+        self.click_watch_stop.set()
+        self.click_watch_ready.set()
+        if self.click_watch_thread is not None:
+            self.click_watch_thread.join(timeout=0.25)
+            self.click_watch_thread = None
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
         with self.fallback_lock:
