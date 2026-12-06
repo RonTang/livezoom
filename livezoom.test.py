@@ -316,6 +316,36 @@ def _close_cursor_log():
             _cursor_log = None
 
 
+WORD_SUBMENU_LOG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "livezoom_word_submenu.log")
+_word_submenu_log = None
+_word_submenu_log_lock = threading.Lock()
+_word_submenu_log_started = time.perf_counter()
+_word_submenu_log_initialized = False
+
+
+def _log_word_submenu(message):
+    global _word_submenu_log, _word_submenu_log_initialized
+    with _word_submenu_log_lock:
+        if _word_submenu_log is None:
+            mode = "a" if _word_submenu_log_initialized else "w"
+            _word_submenu_log = open(
+                WORD_SUBMENU_LOG_PATH, mode, encoding="utf-8")
+            _word_submenu_log_initialized = True
+        elapsed = time.perf_counter() - _word_submenu_log_started
+        _word_submenu_log.write(
+            f"{elapsed:10.6f} tid={threading.get_native_id():5} {message}\n")
+        _word_submenu_log.flush()
+
+
+def _close_word_submenu_log():
+    global _word_submenu_log
+    with _word_submenu_log_lock:
+        if _word_submenu_log is not None:
+            _word_submenu_log.close()
+            _word_submenu_log = None
+
+
 # Windows 默认定时器分辨率 15.6ms，会让 time.sleep(21ms) 睡到 30~40ms，拖垮抓帧节拍。
 # 提到 1ms 后高频态才能真正按 fps 跑满；退出时恢复。
 winmm = ctypes.windll.winmm
@@ -780,6 +810,24 @@ _WORD_MENU_EVENT_IDS = {
     0x800A,  # EVENT_OBJECT_STATECHANGE
     0x8013,  # EVENT_OBJECT_INVOKED
 }
+_WORD_EVENT_NAMES = {
+    0x8004: "REORDER",
+    0x8005: "FOCUS",
+    0x8006: "SELECTION",
+    0x8007: "SELECTIONADD",
+    0x8008: "SELECTIONREMOVE",
+    0x8009: "SELECTIONWITHIN",
+    0x800A: "STATECHANGE",
+    0x800B: "LOCATIONCHANGE",
+    0x800C: "NAMECHANGE",
+    0x800D: "DESCRIPTIONCHANGE",
+    0x800E: "VALUECHANGE",
+    0x800F: "PARENTCHANGE",
+    0x8010: "HELPCHANGE",
+    0x8011: "DEFAULTACTIONCHANGE",
+    0x8012: "ACCELERATORCHANGE",
+    0x8013: "INVOKED",
+}
 
 
 def _process_exe_name(pid):
@@ -825,13 +873,36 @@ def _window_is_word(hwnd):
     return _process_exe_name(pid.value) == "winword.exe"
 
 
-def _cursor_target_is_office():
+def _word_window_diag(hwnd):
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return "0x0"
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    class_name = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    title = (wt.WCHAR * 256)()
+    user32.GetWindowTextW(hwnd, title, len(title))
+    rect = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    style = user32.GetWindowLongPtrW(hwnd, -20) & 0xFFFFFFFF
+    return (
+        f"0x{hwnd:X} proc={_process_exe_name(pid.value)!r} pid={pid.value} "
+        f"class={class_name.value!r} title={title.value!r} "
+        f"visible={bool(user32.IsWindowVisible(hwnd))} "
+        f"topmost={bool(style & 0x8)} ex=0x{style:08X} "
+        f"rect=({rect.left},{rect.top},{rect.right},{rect.bottom})")
+
+
+def _cursor_target_info():
     point = wt.POINT()
     if not user32.GetCursorPos(ctypes.byref(point)):
-        return False
+        return None
     target = int(user32.WindowFromPoint(point) or 0)
     root = int(user32.GetAncestor(target, GA_ROOT) or target)
-    return _window_is_office(target) or _window_is_office(root)
+    return (
+        point, target, root,
+        _window_is_office(target) or _window_is_office(root))
 
 
 def _is_lens_render_window_identity(hwnd):
@@ -3563,13 +3634,28 @@ class TooltipHitThroughGuard:
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
 
     def raise_for_office_pointer(self):
-        if not self.is_visible() or not _cursor_target_is_office():
+        if not self.is_visible():
             return False
+        target_info = _cursor_target_info()
+        if target_info is None:
+            return False
+        point, target, root, is_office = target_info
+        if not is_office:
+            return False
+        started = time.perf_counter()
         result = self._raise_host_above_peer()
         with self.click_watch_lock:
             self.click_watch_until = (
                 time.perf_counter() + OFFICE_CLICK_WATCH_SECONDS)
         self.click_watch_ready.set()
+        if _window_is_word(target) or _window_is_word(root):
+            _log_word_submenu(
+                f"CLICK pos=({point.x},{point.y}) "
+                f"target={_word_window_diag(target)} "
+                f"root={_word_window_diag(root)} "
+                f"lens={_word_window_diag(self.get_host())} "
+                f"result={result} "
+                f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
         return result
 
     def _clear_click_watch(self):
@@ -3632,12 +3718,39 @@ class TooltipHitThroughGuard:
         self.modified.discard(hwnd)
 
     def _on_office_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
-        if event not in _WORD_MENU_EVENT_IDS or not self.is_visible():
-            return
         hwnd_value = int(hwnd or 0)
         root = int(user32.GetAncestor(hwnd_value, GA_ROOT) or hwnd_value)
-        if _window_is_word(hwnd_value) or _window_is_word(root):
-            self._raise_host_above_peer()
+        if not (_window_is_word(hwnd_value) or _window_is_word(root)):
+            return
+        point = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(point))
+        cursor_target = int(user32.WindowFromPoint(point) or 0)
+        cursor_root = int(
+            user32.GetAncestor(cursor_target, GA_ROOT) or cursor_target)
+        host = int(self.get_host() or 0)
+        started = time.perf_counter()
+        with self.click_watch_lock:
+            watch_remaining = max(0.0, self.click_watch_until - started)
+        before_above = bool(
+            self.is_visible() and host and
+            self._tooltip_is_above_host(root, host))
+        result = None
+        if event in _WORD_MENU_EVENT_IDS and self.is_visible():
+            result = self._raise_host_above_peer()
+        after_above = bool(
+            self.is_visible() and host and
+            self._tooltip_is_above_host(root, host))
+        _log_word_submenu(
+            f"EVENT {_WORD_EVENT_NAMES.get(event, hex(event))} "
+            f"object={int(_object or 0)} child={int(_child or 0)} "
+            f"hwnd={_word_window_diag(hwnd_value)} root={_word_window_diag(root)} "
+            f"cursor=({point.x},{point.y}) "
+            f"target={_word_window_diag(cursor_target)} "
+            f"cursor_root={_word_window_diag(cursor_root)} "
+            f"lens={_word_window_diag(host)} watch_us={watch_remaining * 1e6:.0f} "
+            f"before_above={before_above} result={result} "
+            f"after_above={after_above} "
+            f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
 
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         if event == 0x8001:  # DESTROY：只清理登记，不访问已销毁窗口样式。
@@ -5348,6 +5461,8 @@ def main():
     print(f"livezoom v{__version__}  (Ctrl+Alt+H 显示/隐藏, Ctrl+Alt+M PPT全屏唤醒, "
           f"fps={CFG['fps']})", flush=True)
     _log_cursor(f"startup version={__version__}")
+    _log_word_submenu(f"START version={__version__} pid={os.getpid()}")
+    print(f"[word-menu-log] {WORD_SUBMENU_LOG_PATH}", flush=True)
 
     cursor_ctx = CursorCtx()               # 唯一光标合成点，定时刷新动画图像
     wgc = WGCapture()                      # 全帧纯桌面；真实光标仅由 CursorCtx 合成
@@ -6041,6 +6156,7 @@ def main():
       finally:
         _log_cursor("application cleanup finished")
         _close_cursor_log()
+        _close_word_submenu_log()
 
 if __name__ == "__main__":
     try:
