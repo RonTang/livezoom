@@ -3736,13 +3736,19 @@ class TooltipHitThroughGuard:
             self.is_visible() and host and
             self._tooltip_is_above_host(root, host))
         result = None
+        attempts = 0
         actionable = before_above or event in _WORD_MENU_EVENT_IDS
         if event == 0x800B and not before_above:
             style = user32.GetWindowLongPtrW(hwnd_value, -20) & 0xFFFFFFFF
             actionable = bool(
                 user32.IsWindowVisible(hwnd_value) and style & 0x8)
         if actionable and self.is_visible():
-            result = self._raise_host_above_peer()
+            for attempts in range(1, 4):
+                result = self._raise_host_above_peer()
+                if not (host and
+                        self._tooltip_is_above_host(root, host)):
+                    break
+                time.sleep(0.002)
         after_above = bool(
             self.is_visible() and host and
             self._tooltip_is_above_host(root, host))
@@ -3754,7 +3760,7 @@ class TooltipHitThroughGuard:
             f"target={_word_window_diag(cursor_target)} "
             f"cursor_root={_word_window_diag(cursor_root)} "
             f"lens={_word_window_diag(host)} watch_us={watch_remaining * 1e6:.0f} "
-            f"before_above={before_above} result={result} "
+            f"before_above={before_above} result={result} attempts={attempts} "
             f"after_above={after_above} "
             f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
 
