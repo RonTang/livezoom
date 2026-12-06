@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.42"
+__version__ = "0.34.45"
 
 import base64
 import ctypes
@@ -380,6 +380,7 @@ CFG = {
                             # auto=先探测 10 帧锁定，之后每 900 帧重探（内容类型可能变）
     "perf_log": True,           # 每 300 帧打印各阶段耗时，实机调优用
     "filter_fps": 30,           # 镜头下方窗口的后台重绘帧率；前台鼠标抓帧不等待重绘
+    "filter_margin": 96,        # 背景帧四周预抓余量（物理像素）：覆盖拖动两帧之间的位移
     "exclude_from_capture": False, # 默认录屏可见；
                                 # False=保持 WDA_NONE，重叠区用 PrintWindow 实时重建镜头下方内容
     "capture_border": False,      # WGC 采集时屏幕四周的黄色提示边框；托盘可切换
@@ -782,16 +783,23 @@ def _tooltip_overlaps_window(hwnd):
     return overlapping
 
 
-def _is_lens_render_window(hwnd, rect):
-    """pyminiwebview 顶层 WebView 与宿主同矩形，但不是 get_host() 返回的 HWND。"""
+def _is_lens_render_window_identity(hwnd):
+    """识别 pyminiwebview 的独立 WebView 顶层窗口，不依赖其瞬时矩形。"""
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
     if not class_name.value.startswith("Chrome_WidgetWin_"):
         return False
     title = (wt.WCHAR * 256)()
     user32.GetWindowTextW(hwnd, title, len(title))
-    if title.value != "about:blank":
+    return title.value == "about:blank"
+
+
+def _is_lens_render_window(hwnd, rect, known_hwnds=()):
+    """识别镜头渲染窗；已缓存句柄不再受拖动期间矩形滞后的影响。"""
+    if not _is_lens_render_window_identity(hwnd):
         return False
+    if hwnd in known_hwnds:
+        return True
     window_rect = wt.RECT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(window_rect)):
         return False
@@ -816,12 +824,14 @@ def _is_lens_render_window(hwnd, rect):
         abs(window_rect.bottom - host_bottom) <= tolerance)
 
 
-def _lens_exclusion_list(host, rect, extra_hwnds=()):
+def _lens_exclusion_list(host, rect, extra_hwnds=(), known_render_hwnds=()):
     windows = [host]
-    windows.extend(hwnd for hwnd in extra_hwnds if hwnd)
+    windows.extend(hwnd for hwnd in extra_hwnds if hwnd and hwnd not in windows)
+    known = set(known_render_hwnds)
     callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def collect(hwnd, _):
-        if hwnd != host and _is_lens_render_window(hwnd, rect):
+        if (hwnd != host and hwnd not in windows and
+                _is_lens_render_window(hwnd, rect, known)):
             windows.append(hwnd)
         return True
     cb = callback_type(collect)
@@ -831,9 +841,10 @@ def _lens_exclusion_list(host, rect, extra_hwnds=()):
 
 class _MagnificationCapture:
     """全透明离屏 Magnification 控件，返回排除镜头后的 DWM 合成背景。"""
-    def __init__(self, get_host, get_proxy=None):
+    def __init__(self, get_host, get_proxy=None, get_render_hwnds=None):
         self.get_host = get_host
         self.get_proxy = get_proxy
+        self.get_render_hwnds = get_render_hwnds
         self.ok = False
         self.host = self.mag = None
         self._callback = _MAG_CALLBACK(self._on_frame)
@@ -911,7 +922,9 @@ class _MagnificationCapture:
         user32.SetWindowPos(self.host, None, 0, 0, w, h, flags)
         user32.SetWindowPos(self.mag, None, 0, 0, w, h, flags)
         proxy = self.get_proxy() if self.get_proxy is not None else None
-        excluded = _lens_exclusion_list(self.get_host(), rect, (proxy,))
+        known = self.get_render_hwnds() if self.get_render_hwnds is not None else ()
+        excluded = _lens_exclusion_list(
+            self.get_host(), rect, (proxy,), known)
         excluded.append(self.host)
         hwnds = (wt.HWND * len(excluded))(*excluded)
         if not (_mag.MagSetWindowFilterList(self.mag, 0, len(excluded), hwnds)
@@ -945,7 +958,8 @@ class _MagnificationCapture:
 class AsyncWindowFilter:
     """后台发布 DWM 合成背景；Magnification 运行时、滤镜和指针切换均由本线程管理。"""
     def __init__(self, get_host, is_running, is_recordable, cursor_hide_request, cursor_event,
-                 get_proxy=None, cursor_show_event=None, cursor_hide_event=None):
+                 get_proxy=None, cursor_show_event=None, cursor_hide_event=None,
+                 get_render_hwnds=None):
         self.get_host = get_host
         self.is_running = is_running
         self.is_recordable = is_recordable
@@ -954,6 +968,7 @@ class AsyncWindowFilter:
         self.cursor_show_event = cursor_show_event
         self.cursor_hide_event = cursor_hide_event
         self.get_proxy = get_proxy
+        self.get_render_hwnds = get_render_hwnds
         self.fast = False
         self._lock = threading.Lock()
         self._front = None
@@ -1021,7 +1036,8 @@ class AsyncWindowFilter:
         backs: list[_PixelBuffer | None] = [None, None]
         back_index = 0
         announced = False
-        mag = _MagnificationCapture(self.get_host, self.get_proxy)
+        mag = _MagnificationCapture(
+            self.get_host, self.get_proxy, self.get_render_hwnds)
         mag_checked = False
         self._mag_initialized = bool(_mag.MagInitialize())
         if not self._mag_initialized:
@@ -1044,7 +1060,9 @@ class AsyncWindowFilter:
                 try:
                     rc = wt.RECT()
                     if user32.GetWindowRect(self.get_host(), ctypes.byref(rc)) and rc.right > rc.left and rc.bottom > rc.top:
-                        rect = (rc.left, rc.top, rc.right, rc.bottom)
+                        pad = max(0, int(CFG.get("filter_margin", 96))) if self.fast else 0
+                        rect = (rc.left - pad, rc.top - pad,
+                                rc.right + pad, rc.bottom + pad)
                         captured = mag.grab(rect) if mag.ok else None
                         if captured is not None:
                             back, back_rect = captured
@@ -1103,6 +1121,8 @@ class AsyncWindowFilter:
         windows = []
         host = self.get_host()
         proxy = self.get_proxy() if self.get_proxy is not None else None
+        known = (self.get_render_hwnds()
+                 if self.get_render_hwnds is not None else ())
         callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
         def collect(window_hwnd, _):
             if (window_hwnd != host and window_hwnd != proxy and window_hwnd != shell
@@ -1110,7 +1130,7 @@ class AsyncWindowFilter:
                     and not user32.IsIconic(window_hwnd)
                     and not _is_cloaked_window(window_hwnd)
                     and not _is_non_rendering_system_overlay(window_hwnd)
-                    and not _is_lens_render_window(window_hwnd, rect)):
+                    and not _is_lens_render_window(window_hwnd, rect, known)):
                 rc = wt.RECT()
                 if user32.GetWindowRect(window_hwnd, ctypes.byref(rc)) and not (
                         rc.right <= left or rc.left >= right or
@@ -1160,14 +1180,37 @@ class AsyncWindowFilter:
         if left >= right or top >= bottom:
             return
         raw_view = memoryview(raw)
-        blank = b"\x00\x00\x00\xff" * (right - left)
-        for sy in range(top - y, bottom - y):
-            start = (sy * w + left - x) * 4
-            raw_view[start:start + len(blank)] = blank
         with self._lock:
             front, rect = self._front, self._front_rect
             if front is None:
                 return
+            covered = (rect[0] <= left and rect[1] <= top and
+                       rect[2] >= right and rect[3] >= bottom)
+            if not covered:
+                # 拖动方向不同，最新背景帧可能只覆盖镜头旧位置的一部分。
+                # 先用背景帧相对镜头中心对齐兜底，随后再用世界坐标覆盖精确区域，
+                # 避免缺口的预涂黑色在向左拖动时从左侧露出来。
+                blank = b"\x00\x00\x00\xff" * (right - left)
+                for sy in range(top - y, bottom - y):
+                    start = (sy * w + left - x) * 4
+                    raw_view[start:start + len(blank)] = blank
+                lens_w = lr.right - lr.left
+                lens_h = lr.bottom - lr.top
+                snap_left = lr.left - (front.w - lens_w) // 2
+                snap_top = lr.top - (front.h - lens_h) // 2
+                snap_right = snap_left + front.w
+                snap_bottom = snap_top + front.h
+                fill_left = max(left, snap_left)
+                fill_top = max(top, snap_top)
+                fill_right = min(right, snap_right)
+                fill_bottom = min(bottom, snap_bottom)
+                if fill_left < fill_right and fill_top < fill_bottom:
+                    row_bytes = (fill_right - fill_left) * 4
+                    for sy in range(fill_top, fill_bottom):
+                        si = ((sy - snap_top) * front.w +
+                              fill_left - snap_left) * 4
+                        di = ((sy - y) * w + fill_left - x) * 4
+                        raw_view[di:di + row_bytes] = front.view[si:si + row_bytes]
             left = max(left, rect[0]); top = max(top, rect[1])
             right = min(right, rect[2]); bottom = min(bottom, rect[3])
             if left < right and top < bottom:
@@ -4973,50 +5016,66 @@ function setBorder(w, style, color) {{
     e.preventDefault();
     window.zoom_by(e.deltaY > 0 ? -0.25 : 0.25);   // 上滚=放大
   }}, {{passive: false}});
-  let rmb = null, drag = null;
+  let gesture = null;
+  function endGesture(pointerId) {{
+    if (!gesture || (pointerId !== undefined && gesture.id !== pointerId)) return;
+    const id = gesture.id;
+    gesture = null;
+    try {{ lens.releasePointerCapture(id); }} catch (_) {{}}
+  }}
   lens.addEventListener('pointerdown', function(e) {{
-    if (!e.altKey) return;
+    if (!e.altKey || (e.button !== 0 && e.button !== 2)) return;
+    endGesture();   // 新按键总是丢弃上一种手势，避免丢失 pointerup 后串台
     if (e.button === 2) {{
-      rmb = {{id: e.pointerId, x: e.clientX, y: e.clientY, accX: 0, accY: 0}};
-      lens.setPointerCapture(e.pointerId);
+      gesture = {{
+        kind: 'resize', button: 2, id: e.pointerId,
+        x: e.clientX, y: e.clientY, accX: 0, accY: 0
+      }};
+      try {{ lens.setPointerCapture(e.pointerId); }} catch (_) {{}}
       e.preventDefault();
     }} else if (e.button === 0) {{
-      drag = {{id: e.pointerId}};
-      lens.setPointerCapture(e.pointerId);
+      gesture = {{kind: 'move', button: 0, id: e.pointerId}};
+      try {{ lens.setPointerCapture(e.pointerId); }} catch (_) {{}}
       window.begin_drag();
       e.preventDefault();
     }}
   }});
   lens.addEventListener('pointermove', function(e) {{
-    if (drag && e.pointerId === drag.id)
+    if (!gesture || e.pointerId !== gesture.id) return;
+    const held = gesture.button === 0 ? (e.buttons & 1) : (e.buttons & 2);
+    if (!e.altKey || !held) {{
+      endGesture(e.pointerId);
+      return;
+    }}
+    if (gesture.kind === 'move') {{
       window.drag_to();
-    if (!rmb || e.pointerId !== rmb.id) return;
-    const dx = e.clientX - rmb.x, dy = e.clientY - rmb.y;
-    rmb.x = e.clientX; rmb.y = e.clientY;
+      return;
+    }}
+    const dx = e.clientX - gesture.x, dy = e.clientY - gesture.y;
+    gesture.x = e.clientX; gesture.y = e.clientY;
     if (lensShape === 'rectangle') {{
-      rmb.accX += dx; rmb.accY += dy;
+      gesture.accX += dx; gesture.accY += dy;
       let dw = 0, dh = 0;
-      while (rmb.accX >= 30) {{ rmb.accX -= 30; dw++; }}
-      while (rmb.accX <= -30) {{ rmb.accX += 30; dw--; }}
-      while (rmb.accY <= -30) {{ rmb.accY += 30; dh++; }}
-      while (rmb.accY >= 30) {{ rmb.accY -= 30; dh--; }}
+      while (gesture.accX >= 30) {{ gesture.accX -= 30; dw++; }}
+      while (gesture.accX <= -30) {{ gesture.accX += 30; dw--; }}
+      while (gesture.accY <= -30) {{ gesture.accY += 30; dh++; }}
+      while (gesture.accY >= 30) {{ gesture.accY -= 30; dh--; }}
       if (dw || dh) window.rectangle_resize(dw, dh);
     }} else {{
-      rmb.accX += dx - dy;
+      gesture.accX += dx - dy;
       let steps = 0;
-      while (rmb.accX >= 30) {{ rmb.accX -= 30; steps++; }}
-      while (rmb.accX <= -30) {{ rmb.accX += 30; steps--; }}
+      while (gesture.accX >= 30) {{ gesture.accX -= 30; steps++; }}
+      while (gesture.accX <= -30) {{ gesture.accX += 30; steps--; }}
       if (steps) window.circle_resize(steps);
     }}
   }});
   lens.addEventListener('pointerup', function(e) {{
-    if (e.button === 0 && drag && e.pointerId === drag.id) {{
-      drag = null;
-      try {{ lens.releasePointerCapture(e.pointerId); }} catch (_) {{}}
-    }} else if (e.button === 2 && rmb && e.pointerId === rmb.id) {{
-      rmb = null;
-      try {{ lens.releasePointerCapture(e.pointerId); }} catch (_) {{}}
-    }}
+    endGesture(e.pointerId);
+  }});
+  lens.addEventListener('pointercancel', function(e) {{ endGesture(e.pointerId); }});
+  window.addEventListener('blur', function() {{ endGesture(); }});
+  window.addEventListener('keyup', function(e) {{
+    if (e.key === 'Alt') endGesture();
   }});
   lens.addEventListener('contextmenu', function(e) {{ if (e.altKey) e.preventDefault(); }});
 }})();
@@ -5050,6 +5109,7 @@ def main():
     manual_wake = False            # PPT 全屏下用户按快捷键唤醒
     click_through = True
     render_click_through_hwnds = set()
+    lens_render_hwnds = set()
     last_render_click_through_sync = 0.0
     frame_id = 0
     inflight = 0
@@ -5160,7 +5220,8 @@ def main():
         cursor_hide_request, cursor_event,
         get_proxy=lambda: recording_cursor.hwnd,
         cursor_show_event=cursor_show_event,
-        cursor_hide_event=cursor_hide_event)
+        cursor_hide_event=cursor_hide_event,
+        get_render_hwnds=lambda: lens_render_hwnds)
 
     def set_lens_visible(on):
         user32.ShowWindow(get_host(), 4 if on else 0)   # SW_SHOWNOACTIVATE / SW_HIDE
@@ -5182,14 +5243,25 @@ def main():
         rc = wt.RECT()
         if user32.GetWindowRect(get_host(), ctypes.byref(rc)):
             rect = (rc.left, rc.top, rc.right, rc.bottom)
-            discovered = set(_lens_exclusion_list(get_host(), rect))
+            discovered = set(_lens_exclusion_list(
+                get_host(), rect, known_render_hwnds=lens_render_hwnds))
             discovered.discard(get_host())
+            new_render_hwnds = discovered - lens_render_hwnds
+            lens_render_hwnds.update(discovered)
             render_click_through_hwnds.update(discovered)
+            if new_render_hwnds:
+                handles = ", ".join(
+                    f"0x{int(hwnd):X}" for hwnd in sorted(new_render_hwnds))
+                print(f"[filter] WebView 渲染窗已锁定: {handles}", flush=True)
         for hwnd in tuple(render_click_through_hwnds):
             try:
                 set_native_click_through(hwnd, on)
             except _NATIVE_ERRORS:
                 render_click_through_hwnds.discard(hwnd)
+
+    # 静止启动阶段矩形精确，先缓存 WebView 顶层句柄；拖动期间不再重新要求
+    # 四个边界仅差数像素，避免高 DPI 或调度抖动造成单帧自捕获。
+    apply_click_through(True)
 
     def resize_lens(d, rect_height=None):
         # 尺寸改 CSS transform 缩放：窗口几何（SetWindowPos）完全不动——分层窗口
