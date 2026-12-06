@@ -52,6 +52,8 @@ user32.GetCapture.argtypes = []
 user32.GetCapture.restype = wt.HWND
 user32.WindowFromPoint.argtypes = [wt.POINT]
 user32.WindowFromPoint.restype = wt.HWND
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 user32.SetCursorPos.restype = wt.BOOL
 user32.ClipCursor.argtypes = [ctypes.c_void_p]
@@ -425,6 +427,8 @@ MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x0001, 0x0002, 0x4000
 VK_H, VK_M = 0x48, 0x4D
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
 GW_HWNDPREV = 3                # Z 序中紧邻当前窗口上方的窗口
+GA_ROOT = 2                    # GetAncestor：顶层根窗口
+HWND_TOP = 0                   # 同组内 Z 序第一
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOMOVE = 0x0004, 0x0010, 0x0001, 0x0002
 
 # ------------------------- GDI 抓屏 -------------------------
@@ -609,6 +613,14 @@ class TrayIcon:
 # ------------------------- LL 键盘钩子（热键兜底） -------------------------
 _LL_HOOK = None
 _ll_cb_ref = None
+_MOUSE_LL_HOOK = None
+_mouse_ll_cb_ref = None
+_POINTER_BUTTON_EVENTS = {
+    0x0201,  # WM_LBUTTONDOWN
+    0x0202,  # WM_LBUTTONUP
+    0x0204,  # WM_RBUTTONDOWN
+    0x0205,  # WM_RBUTTONUP
+}
 
 def install_ll_hook(on_key, on_alt=None):
     """WH_KEYBOARD_LL 全局键盘钩子：RegisterHotKey 不可用时兜底。
@@ -643,6 +655,25 @@ def install_ll_hook(on_key, on_alt=None):
     _LL_HOOK = user32.SetWindowsHookExW(13, ctypes.cast(_ll_cb_ref, ctypes.c_void_p),
                                         kernel32.GetModuleHandleW(None), 0)
     return bool(_LL_HOOK)
+
+
+def install_mouse_ll_hook(on_button):
+    """WH_MOUSE_LL：Office 接收点击前安排镜头抬升。"""
+    global _MOUSE_LL_HOOK, _mouse_ll_cb_ref
+
+    def _proc(code, wparam, lparam):
+        if code >= 0 and int(wparam) in _POINTER_BUTTON_EVENTS:
+            on_button()
+        return user32.CallNextHookEx(
+            _MOUSE_LL_HOOK, code, wparam, lparam)
+
+    _mouse_ll_cb_ref = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)(_proc)
+    _MOUSE_LL_HOOK = user32.SetWindowsHookExW(
+        14, ctypes.cast(_mouse_ll_cb_ref, ctypes.c_void_p),
+        kernel32.GetModuleHandleW(None), 0)
+    return bool(_MOUSE_LL_HOOK)
+
 
 class _PrintWindowCtx:
     """复用的 GDI 位图，供后台线程离屏渲染窗口或保存一帧重建结果。"""
@@ -735,6 +766,53 @@ def _is_tooltip_window(hwnd):
     return class_name.value in (
         "tooltips_class32", "MicrosoftWindowsTooltip", "Net UI Tool Window",
         "Qt5QWindowToolTipSaveBits")
+
+
+_OFFICE_PROCESS_NAMES = {"winword.exe", "wps.exe"}
+_OFFICE_PROCESS_CACHE = {}
+
+
+def _process_exe_name(pid):
+    pid = int(pid or 0)
+    if pid in _OFFICE_PROCESS_CACHE:
+        return _OFFICE_PROCESS_CACHE[pid]
+    proc = kernel32.OpenProcess(0x1000, False, pid)
+    if not proc:
+        return ""
+    try:
+        name = (wt.WCHAR * 260)()
+        size = wt.DWORD(260)
+        if not kernel32.QueryFullProcessImageNameW(
+                proc, 0, name, ctypes.byref(size)):
+            return ""
+        process_name = name.value.rsplit("\\", 1)[-1].lower()
+        _OFFICE_PROCESS_CACHE[pid] = process_name
+        return process_name
+    finally:
+        kernel32.CloseHandle(proc)
+
+
+def _window_is_office(hwnd):
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return False
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if _process_exe_name(pid.value) in _OFFICE_PROCESS_NAMES:
+        return True
+    title = (wt.WCHAR * 256)()
+    user32.GetWindowTextW(hwnd, title, len(title))
+    title_l = title.value.lower()
+    return "microsoft word" in title_l or "wps office" in title_l
+
+
+def _cursor_target_is_office():
+    point = wt.POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        return False
+    target = int(user32.WindowFromPoint(point) or 0)
+    root = int(user32.GetAncestor(target, GA_ROOT) or target)
+    return _window_is_office(target) or _window_is_office(root)
 
 
 def _is_lens_render_window_identity(hwnd):
@@ -3380,6 +3458,11 @@ class TooltipHitThroughGuard:
         self.modified = set()
         self.fallback_tooltips = set()
         self.fallback_lock = threading.Lock()
+        self.click_watch_ready = threading.Event()
+        self.click_watch_stop = threading.Event()
+        self.click_watch_lock = threading.Lock()
+        self.click_watch_until = 0.0
+        self.click_watch_thread = None
         self.hook = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
@@ -3418,6 +3501,43 @@ class TooltipHitThroughGuard:
                 return True
             current = user32.GetWindow(current, GW_HWNDPREV)
         return False
+
+    def _raise_host_above_peer(self):
+        """镜头已是 TOPMOST 时放到同组第一，解决 Office 菜单抢顶。"""
+        host = int(self.get_host() or 0)
+        if not host:
+            return False
+        return bool(user32.SetWindowPos(
+            host, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+
+    def raise_for_office_pointer(self):
+        if not self.is_visible() or not _cursor_target_is_office():
+            return False
+        result = self._raise_host_above_peer()
+        self._arm_click_watch()
+        return result
+
+    def _arm_click_watch(self):
+        with self.click_watch_lock:
+            self.click_watch_until = time.perf_counter() + 0.200
+        self.click_watch_ready.set()
+
+    def _click_watch_loop(self):
+        while not self.click_watch_stop.is_set():
+            if not self.click_watch_ready.wait(0.5):
+                continue
+            self.click_watch_ready.clear()
+            while not self.click_watch_stop.is_set():
+                with self.click_watch_lock:
+                    deadline = self.click_watch_until
+                now = time.perf_counter()
+                if now >= deadline:
+                    break
+                if self.is_visible():
+                    self._raise_host_above_peer()
+                self.click_watch_stop.wait(
+                    min(0.008, max(0.0, deadline - now)))
 
     def _make_hit_through(self, hwnd):
         class_name = (wt.WCHAR * 256)()
@@ -3497,6 +3617,9 @@ class TooltipHitThroughGuard:
         return False
 
     def install(self):
+        self.click_watch_thread = threading.Thread(
+            target=self._click_watch_loop, daemon=True)
+        self.click_watch_thread.start()
         self.hook = user32.SetWinEventHook(
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
         if not self.hook:
@@ -3504,6 +3627,11 @@ class TooltipHitThroughGuard:
         return bool(self.hook)
 
     def close(self):
+        self.click_watch_stop.set()
+        self.click_watch_ready.set()
+        if self.click_watch_thread is not None:
+            self.click_watch_thread.join(timeout=0.25)
+            self.click_watch_thread = None
         for hwnd in list(self.modified):
             self._restore_one(hwnd)
         with self.fallback_lock:
@@ -5734,6 +5862,9 @@ def main():
             recording_cursor, lambda: visible, get_host)
         tooltip_guard_ref["guard"] = tooltip_guard
         tooltip_guard.install()
+        if not install_mouse_ll_hook(
+                tooltip_guard.raise_for_office_pointer):
+            print("[office] 点击快路径钩子安装失败", flush=True)
         msg = wt.MSG()
         try:
             while True:
@@ -5756,6 +5887,8 @@ def main():
                     user32.UnregisterHotKey(None, hotkey_id)
             if _LL_HOOK:
                 user32.UnhookWindowsHookEx(_LL_HOOK)
+            if _MOUSE_LL_HOOK:
+                user32.UnhookWindowsHookEx(_MOUSE_LL_HOOK)
             if tray:
                 tray.close()
 
