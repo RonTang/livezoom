@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.46"
+__version__ = "0.34.47"
 
 import base64
 import ctypes
@@ -346,6 +346,36 @@ def _close_word_submenu_log():
             _word_submenu_log = None
 
 
+TOOLTIP_LOG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "livezoom_tooltip.log")
+_tooltip_log = None
+_tooltip_log_lock = threading.Lock()
+_tooltip_log_started = time.perf_counter()
+_tooltip_log_initialized = False
+
+
+def _log_tooltip(message):
+    global _tooltip_log, _tooltip_log_initialized
+    with _tooltip_log_lock:
+        if _tooltip_log is None:
+            mode = "a" if _tooltip_log_initialized else "w"
+            _tooltip_log = open(
+                TOOLTIP_LOG_PATH, mode, encoding="utf-8")
+            _tooltip_log_initialized = True
+        elapsed = time.perf_counter() - _tooltip_log_started
+        _tooltip_log.write(
+            f"{elapsed:10.6f} tid={threading.get_native_id():5} {message}\n")
+        _tooltip_log.flush()
+
+
+def _close_tooltip_log():
+    global _tooltip_log
+    with _tooltip_log_lock:
+        if _tooltip_log is not None:
+            _tooltip_log.close()
+            _tooltip_log = None
+
+
 # Windows 默认定时器分辨率 15.6ms，会让 time.sleep(21ms) 睡到 30~40ms，拖垮抓帧节拍。
 # 提到 1ms 后高频态才能真正按 fps 跑满；退出时恢复。
 winmm = ctypes.windll.winmm
@@ -654,6 +684,12 @@ _POINTER_INPUT_EVENTS = {
     0x0204,  # WM_RBUTTONDOWN
     0x0205,  # WM_RBUTTONUP
 }
+_POINTER_EVENT_NAMES = {
+    0x0201: "LDOWN",
+    0x0202: "LUP",
+    0x0204: "RDOWN",
+    0x0205: "RUP",
+}
 
 def install_ll_hook(on_key, on_alt=None):
     """WH_KEYBOARD_LL 全局键盘钩子：RegisterHotKey 不可用时兜底。
@@ -696,7 +732,7 @@ def install_mouse_ll_hook(on_button):
 
     def _proc(code, wparam, lparam):
         if code >= 0 and int(wparam) in _POINTER_INPUT_EVENTS:
-            on_button()
+            on_button(int(wparam))
         return user32.CallNextHookEx(
             _MOUSE_LL_HOOK, code, wparam, lparam)
 
@@ -796,9 +832,11 @@ def _is_cloaked_window(hwnd):
 def _is_tooltip_window(hwnd):
     class_name = (wt.WCHAR * 256)()
     user32.GetClassNameW(hwnd, class_name, len(class_name))
-    return class_name.value in (
+    class_value = class_name.value
+    return class_value in (
         "tooltips_class32", "MicrosoftWindowsTooltip", "Net UI Tool Window",
-        "Qt5QWindowToolTipSaveBits")
+        "OfficeTooltip", "Qt5QWindowToolTipSaveBits",
+        "Qt5QWindowToolSaveBits")
 
 
 _OFFICE_PROCESS_NAMES = {"winword.exe", "wps.exe"}
@@ -893,6 +931,53 @@ def _word_window_diag(hwnd):
         f"visible={bool(user32.IsWindowVisible(hwnd))} "
         f"topmost={bool(style & 0x8)} ex=0x{style:08X} "
         f"rect=({rect.left},{rect.top},{rect.right},{rect.bottom})")
+
+
+def _tooltip_window_diag(hwnd):
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return "hwnd=0x0"
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    class_name = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    title = (wt.WCHAR * 256)()
+    user32.GetWindowTextW(hwnd, title, len(title))
+    root = int(user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
+    owner = int(user32.GetWindow(hwnd, 4) or 0)
+    rect = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    style = user32.GetWindowLongPtrW(hwnd, -20) & 0xFFFFFFFF
+    return (
+        f"hwnd=0x{hwnd:X} root=0x{root:X} owner=0x{owner:X} "
+        f"proc={_process_exe_name(pid.value)!r} pid={pid.value} "
+        f"class={class_name.value!r} title={title.value!r} "
+        f"visible={bool(user32.IsWindowVisible(hwnd))} "
+        f"topmost={bool(style & 0x8)} ex=0x{style:08X} "
+        f"rect=({rect.left},{rect.top},{rect.right},{rect.bottom})")
+
+
+def _tooltip_event_candidate(hwnd):
+    """日志候选：已知 tooltip 或 Word/WPS 的 SHOW/HIDE，未知类也先留证据。"""
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return False
+    if _is_tooltip_window(hwnd):
+        return True
+    class_name = (wt.WCHAR * 256)()
+    user32.GetClassNameW(hwnd, class_name, len(class_name))
+    class_l = class_name.value.lower()
+    if any(hint in class_l for hint in (
+            "tooltip", "tool tip", "toolsavebits", "qtiplabel")):
+        return True
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if _process_exe_name(pid.value) in _OFFICE_PROCESS_NAMES:
+        return True
+    root = int(user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
+    root_pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(root, ctypes.byref(root_pid))
+    return _process_exe_name(root_pid.value) in _OFFICE_PROCESS_NAMES
 
 
 def _cursor_target_info():
@@ -3582,6 +3667,9 @@ class TooltipHitThroughGuard:
         self.click_watch_lock = threading.Lock()
         self.click_watch_until = 0.0
         self.click_watch_thread = None
+        self.tooltip_log_lock = threading.Lock()
+        self.tooltip_log_last = {}
+        self.tooltip_log_suppressed = {}
         self.hook = None
         self.office_hook = None
         self.callback = ctypes.WINFUNCTYPE(
@@ -3590,6 +3678,25 @@ class TooltipHitThroughGuard:
         self.office_callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
             wt.DWORD, wt.DWORD)(self._on_office_event)
+
+    def _log_tooltip_event(self, key, message, min_interval=0.0):
+        now = time.perf_counter()
+        with self.tooltip_log_lock:
+            last = self.tooltip_log_last.get(key, 0.0)
+            if min_interval and now - last < min_interval:
+                self.tooltip_log_suppressed[key] = (
+                    self.tooltip_log_suppressed.get(key, 0) + 1)
+                return
+            suppressed = self.tooltip_log_suppressed.pop(key, 0)
+            self.tooltip_log_last[key] = now
+            if len(self.tooltip_log_last) > 512:
+                stale = [k for k, value in self.tooltip_log_last.items()
+                         if now - value > 30.0]
+                for stale_key in stale:
+                    self.tooltip_log_last.pop(stale_key, None)
+                    self.tooltip_log_suppressed.pop(stale_key, None)
+        suffix = f" suppressed={suppressed}" if suppressed else ""
+        _log_tooltip(f"{message}{suffix}")
 
     def _remember_fallback(self, hwnd):
         hwnd = int(hwnd or 0)
@@ -3634,7 +3741,7 @@ class TooltipHitThroughGuard:
             host, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
 
-    def raise_for_office_pointer(self):
+    def raise_for_office_pointer(self, pointer_event=0):
         if not self.is_visible():
             return False
         target_info = _cursor_target_info()
@@ -3649,14 +3756,17 @@ class TooltipHitThroughGuard:
             self.click_watch_until = (
                 time.perf_counter() + OFFICE_CLICK_WATCH_SECONDS)
         self.click_watch_ready.set()
+        event_name = _POINTER_EVENT_NAMES.get(pointer_event, hex(pointer_event))
+        message = (
+            f"POINTER {event_name} result={result} pos=({point.x},{point.y}) "
+            f"target={_tooltip_window_diag(target)} "
+            f"root={_tooltip_window_diag(root)} "
+            f"lens={_tooltip_window_diag(self.get_host())} "
+            f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
+        self._log_tooltip_event(
+            ("pointer", pointer_event, target, root, result), message)
         if _window_is_word(target) or _window_is_word(root):
-            _log_word_submenu(
-                f"CLICK pos=({point.x},{point.y}) "
-                f"target={_word_window_diag(target)} "
-                f"root={_word_window_diag(root)} "
-                f"lens={_word_window_diag(self.get_host())} "
-                f"result={result} "
-                f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
+            _log_word_submenu(message.replace("POINTER ", "CLICK ", 1))
         return result
 
     def _clear_click_watch(self):
@@ -3669,6 +3779,8 @@ class TooltipHitThroughGuard:
             if not self.click_watch_ready.wait(0.5):
                 continue
             self.click_watch_ready.clear()
+            started = time.perf_counter()
+            calls = successes = 0
             while not self.click_watch_stop.is_set():
                 with self.click_watch_lock:
                     deadline = self.click_watch_until
@@ -3679,15 +3791,21 @@ class TooltipHitThroughGuard:
                             self.click_watch_until = 0.0
                     break
                 if self.is_visible():
-                    self._raise_host_above_peer()
+                    calls += 1
+                    successes += int(self._raise_host_above_peer())
                 self.click_watch_stop.wait(
                     min(OFFICE_WATCH_INTERVAL_SECONDS,
                         max(0.0, deadline - now)))
+            if calls:
+                self._log_tooltip_event(
+                    ("watch",),
+                    f"WATCH DONE calls={calls} successes={successes} "
+                    f"elapsed_us={(time.perf_counter() - started) * 1e6:.1f}")
 
     def _make_hit_through(self, hwnd):
         class_name = (wt.WCHAR * 256)()
         user32.GetClassNameW(hwnd, class_name, len(class_name))
-        if class_name.value.startswith("Qt5QWindowToolTip"):
+        if class_name.value.startswith("Qt5QWindowTool"):
             return
         if hwnd in self.modified:
             return
@@ -3706,6 +3824,10 @@ class TooltipHitThroughGuard:
         actual = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
         _log_cursor(f"tooltip 循环修复 hwnd=0x{int(hwnd or 0):X} "
                     f"before=0x{ex_style:08X} after=0x{actual:08X}")
+        _log_tooltip(
+            f"HIT_THROUGH hwnd=0x{int(hwnd or 0):X} "
+            f"before=0x{ex_style:08X} after=0x{actual:08X} "
+            f"window={_tooltip_window_diag(hwnd)}")
 
     def _restore_one(self, hwnd):
         if hwnd not in self.modified:
@@ -3716,12 +3838,16 @@ class TooltipHitThroughGuard:
                 _write_window_long(hwnd, GWL_EXSTYLE, ex_style & ~WS_EX_TRANSPARENT)
             except _NATIVE_ERRORS as exc:
                 _log_cursor(f"tooltip 样式恢复失败 hwnd=0x{int(hwnd or 0):X}: {exc}")
+        _log_tooltip(
+            f"RESTORE hwnd=0x{int(hwnd or 0):X} "
+            f"window={_tooltip_window_diag(hwnd)}")
         self.modified.discard(hwnd)
 
     def _on_office_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         hwnd_value = int(hwnd or 0)
         root = int(user32.GetAncestor(hwnd_value, GA_ROOT) or hwnd_value)
-        if not (_window_is_word(hwnd_value) or _window_is_word(root)):
+        is_word = _window_is_word(hwnd_value) or _window_is_word(root)
+        if not (_window_is_office(hwnd_value) or _window_is_office(root)):
             return
         point = wt.POINT()
         user32.GetCursorPos(ctypes.byref(point))
@@ -3752,7 +3878,7 @@ class TooltipHitThroughGuard:
         after_above = bool(
             self.is_visible() and host and
             self._tooltip_is_above_host(root, host))
-        _log_word_submenu(
+        message = (
             f"EVENT {_WORD_EVENT_NAMES.get(event, hex(event))} "
             f"object={int(_object or 0)} child={int(_child or 0)} "
             f"hwnd={_word_window_diag(hwnd_value)} root={_word_window_diag(root)} "
@@ -3763,25 +3889,57 @@ class TooltipHitThroughGuard:
             f"before_above={before_above} result={result} attempts={attempts} "
             f"after_above={after_above} "
             f"callback_us={(time.perf_counter() - started) * 1e6:.1f}")
+        self._log_tooltip_event(
+            ("office", event, hwnd_value, root, before_above,
+             after_above, result, attempts),
+            message,
+            min_interval=0.05)
+        if is_word:
+            _log_word_submenu(message)
 
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         if event == 0x8001:  # DESTROY：只清理登记，不访问已销毁窗口样式。
             self._forget_fallback(hwnd)
             self.modified.discard(hwnd)
             return
-        if not _is_tooltip_window(hwnd):
+        if not _tooltip_event_candidate(hwnd):
             return
+        hwnd_value = int(hwnd or 0)
+        recognized = _is_tooltip_window(hwnd_value)
+        host = int(self.get_host() or 0)
+        overlap = bool(
+            self.is_visible() and self._tooltip_overlaps_host(hwnd_value))
+        above_before = bool(
+            host and
+            self._tooltip_is_above_host(hwnd_value, host))
+        action = None
         if event == 0x8002:  # SHOW
-            self._remember_fallback(hwnd)
-            if self.is_visible() and self._tooltip_overlaps_host(hwnd):
-                user32.SetWindowPos(
-                    self.get_host(), -1, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-            if self.cursor_guard.roles_transparent:
-                self._make_hit_through(hwnd)
+            if recognized:
+                self._remember_fallback(hwnd_value)
+                if overlap:
+                    action = self._raise_host_above_peer()
+                if self.cursor_guard.roles_transparent:
+                    self._make_hit_through(hwnd_value)
         elif event == 0x8003:  # HIDE
-            self._forget_fallback(hwnd)
-            self._restore_one(hwnd)
+            if recognized:
+                self._forget_fallback(hwnd_value)
+                self._restore_one(hwnd_value)
+        above_after = bool(
+            host and
+            self._tooltip_is_above_host(hwnd_value, host))
+        event_name = {
+            0x8000: "CREATE",
+            0x8002: "SHOW",
+            0x8003: "HIDE",
+        }.get(event, hex(event))
+        self._log_tooltip_event(
+            ("tooltip", event, hwnd_value, recognized, overlap,
+             above_before, above_after, action),
+            f"TOOLTIP {event_name} recognized={recognized} "
+            f"overlap={overlap} above_before={above_before} "
+            f"action={action} above_after={above_after} "
+            f"window={_tooltip_window_diag(hwnd_value)} "
+            f"lens={_tooltip_window_diag(host)}")
 
     def fallback_raise_if_needed(self):
         """300ms 低频兜底：仅当已记录的 tooltip 仍实际压在镜头之上才调用。"""
@@ -3802,9 +3960,15 @@ class TooltipHitThroughGuard:
             if (not self._tooltip_overlaps_host(tooltip) or
                     not self._tooltip_is_above_host(tooltip, host)):
                 continue
-            return bool(user32.SetWindowPos(
+            result = bool(user32.SetWindowPos(
                 host, -1, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+            self._log_tooltip_event(
+                ("fallback", tooltip, result),
+                f"FALLBACK result={result} "
+                f"window={_tooltip_window_diag(tooltip)} "
+                f"lens={_tooltip_window_diag(host)}")
+            return result
         return False
 
     def install(self):
@@ -5474,7 +5638,11 @@ def main():
           f"fps={CFG['fps']})", flush=True)
     _log_cursor(f"startup version={__version__}")
     _log_word_submenu(f"START version={__version__} pid={os.getpid()}")
+    _log_tooltip(
+        f"START version={__version__} pid={os.getpid()} "
+        f"office_processes={sorted(_OFFICE_PROCESS_NAMES)}")
     print(f"[word-menu-log] {WORD_SUBMENU_LOG_PATH}", flush=True)
+    print(f"[tooltip-log] {TOOLTIP_LOG_PATH}", flush=True)
 
     cursor_ctx = CursorCtx()               # 唯一光标合成点，定时刷新动画图像
     wgc = WGCapture()                      # 全帧纯桌面；真实光标仅由 CursorCtx 合成
@@ -6169,6 +6337,7 @@ def main():
         _log_cursor("application cleanup finished")
         _close_cursor_log()
         _close_word_submenu_log()
+        _close_tooltip_log()
 
 if __name__ == "__main__":
     try:
