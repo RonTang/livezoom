@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log3"
+__version__ = "0.34.45-log4"
 
 import base64
 import ctypes
@@ -461,6 +461,29 @@ GA_ROOT = 2                    # GetAncestor：顶层根窗口
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOMOVE = 0x0004, 0x0010, 0x0001, 0x0002
 WS_EX_TOPMOST = 0x00000008
 
+GUI_INMENUMODE = 0x00000004
+GUI_SYSTEMMENUMODE = 0x00000008
+GUI_POPUPMENUMODE = 0x00000010
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("flags", wt.DWORD),
+        ("hwndActive", wt.HWND),
+        ("hwndFocus", wt.HWND),
+        ("hwndCapture", wt.HWND),
+        ("hwndMenuOwner", wt.HWND),
+        ("hwndMoveSize", wt.HWND),
+        ("hwndCaret", wt.HWND),
+        ("rcCaret", wt.RECT),
+    ]
+
+
+user32.GetGUIThreadInfo.argtypes = [
+    wt.DWORD, ctypes.POINTER(GUITHREADINFO)]
+user32.GetGUIThreadInfo.restype = wt.BOOL
+
 # ------------------------- GDI 抓屏 -------------------------
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [("biSize", wt.DWORD), ("biWidth", ctypes.c_long),
@@ -884,6 +907,31 @@ def _all_top_level_windows():
     callback = callback_type(collect)
     user32.EnumWindows(callback, 0)
     return windows
+
+
+def _gui_thread_probe(hwnd):
+    pid = wt.DWORD()
+    thread_id = user32.GetWindowThreadProcessId(
+        hwnd, ctypes.byref(pid))
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(GUITHREADINFO)
+    if not thread_id or not user32.GetGUIThreadInfo(
+            thread_id, ctypes.byref(info)):
+        return f"hwnd=0x{int(hwnd or 0):X} tid={thread_id} unavailable"
+    modes = []
+    if info.flags & GUI_INMENUMODE:
+        modes.append("INMENU")
+    if info.flags & GUI_SYSTEMMENUMODE:
+        modes.append("SYSTEMMENU")
+    if info.flags & GUI_POPUPMENUMODE:
+        modes.append("POPUPMENU")
+    return (
+        f"hwnd=0x{int(hwnd or 0):X} tid={thread_id} flags=0x{info.flags:08X} "
+        f"modes={','.join(modes) if modes else 'none'} "
+        f"active=0x{int(info.hwndActive or 0):X} "
+        f"focus=0x{int(info.hwndFocus or 0):X} "
+        f"capture=0x{int(info.hwndCapture or 0):X} "
+        f"menu_owner=0x{int(info.hwndMenuOwner or 0):X}")
 
 
 def _is_lens_render_window_identity(hwnd):
@@ -3738,6 +3786,11 @@ class TooltipHitThroughGuard:
         above = self._windows_above_host(host)
         above_set = set(above)
         windows = []
+        office_hwnds = set()
+        if is_office(foreground_probe):
+            office_hwnds.add(foreground)
+        if is_office(cursor_root_probe):
+            office_hwnds.add(cursor_root)
         for hwnd in _all_top_level_windows():
             if not hwnd or hwnd == host:
                 continue
@@ -3763,15 +3816,20 @@ class TooltipHitThroughGuard:
             above_host = hwnd in above_set
             if not (is_office_window or looks_popup or above_host):
                 continue
+            if is_office_window:
+                office_hwnds.add(hwnd)
             windows.append(
                 f"[{_format_probe(probe)} overlap={overlap} "
                 f"above_host={above_host}]")
         windows.sort()
+        gui_states = [
+            _gui_thread_probe(hwnd) for hwnd in sorted(office_hwnds)]
         signature = (
             foreground,
             cursor_target,
             cursor_root,
             tuple(windows),
+            tuple(gui_states),
         )
         if signature == self.snapshot_signature:
             return
@@ -3787,7 +3845,8 @@ class TooltipHitThroughGuard:
             f"cursor=({point.x},{point.y}) cursor_target={cursor_text} "
             f"cursor_root={root_text} lens_rect={host_rect_text} "
             f"above={' | '.join(f'0x{hwnd:X}' for hwnd in above)} "
-            f"windows={' || '.join(windows) if windows else 'none'}")
+            f"windows={' || '.join(windows) if windows else 'none'} "
+            f"gui={' || '.join(gui_states) if gui_states else 'none'}")
 
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         self._log_probe_event(event, hwnd, _object, _child)
