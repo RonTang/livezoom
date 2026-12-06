@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.57"
+__version__ = "0.34.59"
 
 import base64
 import ctypes
@@ -641,7 +641,11 @@ class TrayIcon:
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
             if lparam == 0x0202:                       # WM_LBUTTONUP
-                self.on_click()
+                try:
+                    self.on_click()
+                except BaseException:
+                    print("[tray] 左键回调异常", flush=True)
+                    traceback.print_exc()
             elif lparam == 0x0205:                     # WM_RBUTTONUP
                 pt = wt.POINT()
                 user32.GetCursorPos(ctypes.byref(pt))
@@ -665,7 +669,11 @@ class TrayIcon:
                 finally:
                     user32.DestroyMenu(menu)
                 if cmd:
-                    self.on_command(cmd)
+                    try:
+                        self.on_command(cmd)
+                    except BaseException:
+                        print(f"[tray] 菜单命令 {cmd} 异常", flush=True)
+                        traceback.print_exc()
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def close(self):
@@ -6508,13 +6516,16 @@ def main():
         cursor_ctx.close()
         wgc.close()
         kernel32.SetConsoleCtrlHandler(ctypes.cast(_ctrl_cb, ctypes.c_void_p), False)
-        # 让 WebView2 走 WM_DESTROY 正常销毁再退出，缓解 Chromium 退出时
-        # "Chrome_WidgetWin_0 Error=1412"（类注销时仍有窗口未销毁）的噪音。
-        # 无害但碍眼；若仍出现，属库内部销毁顺序，不影响功能。
+        # 显式走库的完整关闭顺序：宿主、WebView 和窗口类依次注销。
+        # 只 DestroyWindow 宿主会把 WebView 类注销拖到解释器析构阶段，
+        # 触发 Chromium "Chrome_WidgetWin_0 Error=1411/1412" 噪音。
         try:
-            user32.DestroyWindow(get_host())
-        except OSError:                    # ctypes 失败抛 WinError(OSError 子类)
-            pass
+            win.close()
+        except Exception:
+            try:
+                user32.DestroyWindow(get_host())
+            except Exception:
+                pass
         qmsg = wt.MSG()
         for _ in range(200):
             if not user32.PeekMessageW(ctypes.byref(qmsg), None, 0, 0, 0x0001):  # PM_REMOVE
