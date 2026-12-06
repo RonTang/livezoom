@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log7"
+__version__ = "0.34.45-log8"
 
 import base64
 import ctypes
@@ -94,6 +94,8 @@ user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
 user32.PrintWindow.restype = wt.BOOL
 user32.EnumWindows.argtypes = [ctypes.c_void_p, wt.LPARAM]
 user32.EnumWindows.restype = wt.BOOL
+user32.EnumChildWindows.argtypes = [wt.HWND, ctypes.c_void_p, wt.LPARAM]
+user32.EnumChildWindows.restype = wt.BOOL
 user32.IsIconic.argtypes = [wt.HWND]
 user32.IsIconic.restype = wt.BOOL
 user32.PaintDesktop.argtypes = [wt.HDC]
@@ -825,8 +827,7 @@ def _is_tooltip_window(hwnd):
     user32.GetClassNameW(hwnd, class_name, len(class_name))
     return class_name.value in (
         "tooltips_class32", "MicrosoftWindowsTooltip", "Net UI Tool Window",
-        "OfficeTooltip", "Qt5QWindowToolTipSaveBits",
-        "Qt5QWindowToolSaveBits")
+        "Qt5QWindowToolTipSaveBits")
 
 
 _WORD_PROCESS_NAMES = {"winword.exe", "wps.exe"}
@@ -903,13 +904,13 @@ def _window_probe(hwnd, force_process=False):
     }
 
 
-def _is_dropdown_probe_candidate(probe, event_object):
+def _is_dropdown_probe_candidate(probe, _event_object):
     class_l = probe["class"].lower()
     title_l = probe["title"].lower()
     looks_popup = any(
         hint in class_l or hint in title_l for hint in _POPUP_CLASS_HINTS)
     is_word = probe["proc"] in _WORD_PROCESS_NAMES
-    return looks_popup or (is_word and int(event_object or 0) == 0)
+    return looks_popup or is_word
 
 
 def _format_probe(probe):
@@ -941,6 +942,19 @@ def _all_top_level_windows():
 
     callback = callback_type(collect)
     user32.EnumWindows(callback, 0)
+    return windows
+
+
+def _all_child_windows(root):
+    windows = []
+    callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def collect(hwnd, _):
+        windows.append(int(hwnd or 0))
+        return True
+
+    callback = callback_type(collect)
+    user32.EnumChildWindows(root, callback, 0)
     return windows
 
 
@@ -3672,7 +3686,7 @@ class TooltipHitThroughGuard:
     def _make_hit_through(self, hwnd):
         class_name = (wt.WCHAR * 256)()
         user32.GetClassNameW(hwnd, class_name, len(class_name))
-        if class_name.value.startswith("Qt5QWindowTool"):
+        if class_name.value.startswith("Qt5QWindowToolTip"):
             return
         if hwnd in self.modified:
             return
@@ -3719,7 +3733,7 @@ class TooltipHitThroughGuard:
         cached = self.probe_windows.get(hwnd_value)
         if event == 0x8003 and not cached:
             return
-        probe = _window_probe(hwnd)
+        probe = _window_probe(hwnd, force_process=True)
         if probe is None:
             return
         if (event != 0x8003 and not cached and
@@ -3867,6 +3881,32 @@ class TooltipHitThroughGuard:
             windows.append(
                 f"[{_format_probe(probe)} overlap={overlap} "
                 f"above_host={above_host}]")
+            if is_office_window:
+                for child in _all_child_windows(hwnd):
+                    child_probe = _window_probe(
+                        child, force_process=True)
+                    if (child_probe is None or
+                            not child_probe["visible"]):
+                        continue
+                    child_class_l = child_probe["class"].lower()
+                    if child_class_l.startswith("livezoom_"):
+                        continue
+                    child_left, child_top, child_right, child_bottom = (
+                        child_probe["rect"])
+                    child_overlap = not (
+                        child_right <= host_rect.left or
+                        child_left >= host_rect.right or
+                        child_bottom <= host_rect.top or
+                        child_top >= host_rect.bottom)
+                    child_popup = any(
+                        hint in child_class_l or
+                        hint in child_probe["title"].lower()
+                        for hint in _POPUP_CLASS_HINTS)
+                    if not (child_overlap or child_popup):
+                        continue
+                    windows.append(
+                        f"[CHILD {_format_probe(child_probe)} "
+                        f"overlap={child_overlap}]")
         windows.sort()
         gui_states = [
             _gui_thread_probe(hwnd) for hwnd in sorted(office_hwnds)]
