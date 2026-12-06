@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.48"
+__version__ = "0.34.49"
 
 import base64
 import ctypes
@@ -981,20 +981,16 @@ def _tooltip_event_candidate(hwnd):
 
 
 def _is_tooltip_capture_overlay(hwnd):
-    """可从 Magnification 背景中排除的小型 tooltip/弹层，不包含 Office 主窗口。"""
+    """只排除明确识别的小型 tooltip，避免误排除 Office 常驻 helper 层。"""
     hwnd = int(hwnd or 0)
-    if not hwnd:
+    if not hwnd or not _is_tooltip_window(hwnd):
         return False
-    if _is_tooltip_window(hwnd):
-        return True
-    class_name = (wt.WCHAR * 256)()
-    user32.GetClassNameW(hwnd, class_name, len(class_name))
-    class_l = class_name.value.lower()
-    if class_name.value == "_WwP":
-        return True
-    return any(hint in class_l for hint in (
-        "tooltip", "tool tip", "toolsavebits", "qtiplabel",
-        "dropshadow", "drop shadow"))
+    rect = wt.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    return 0 < width <= 800 and 0 < height <= 600
 
 
 def _cursor_target_info():
@@ -3865,7 +3861,10 @@ class TooltipHitThroughGuard:
     def _make_hit_through(self, hwnd):
         class_name = (wt.WCHAR * 256)()
         user32.GetClassNameW(hwnd, class_name, len(class_name))
-        if class_name.value.startswith("Qt5QWindowTool"):
+        if class_name.value.startswith("Qt5QWindowToolTip"):
+            _log_tooltip(
+                f"HIT_THROUGH_SKIP reason=qt_tooltip_core "
+                f"window={_tooltip_window_diag(hwnd)}")
             return
         if hwnd in self.modified:
             return
