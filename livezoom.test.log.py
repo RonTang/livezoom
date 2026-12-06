@@ -16,7 +16,7 @@ PPT 全屏联动、录屏可见模式和真实光标动画。
 # ↑ 库将 run() 标注为 NoReturn，导致 finally 被误报不可达（实际 terminate 后正常返回）。
 # 治本：改 pyminiwebview 的 run() 标注后，本行即可删除。
 
-__version__ = "0.34.45-log5"
+__version__ = "0.34.45-log6"
 
 import base64
 import ctypes
@@ -458,6 +458,7 @@ WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x010
 GW_HWNDPREV = 3                # Z 序中紧邻当前窗口上方的窗口
 GW_OWNER = 4                   # owner 窗口
 GA_ROOT = 2                    # GetAncestor：顶层根窗口
+HWND_TOP = 0                    # 同组内 Z 序第一
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOMOVE = 0x0004, 0x0010, 0x0001, 0x0002
 WS_EX_TOPMOST = 0x00000008
 
@@ -3645,6 +3646,17 @@ class TooltipHitThroughGuard:
                 tooltip_rect.bottom <= host_rect.top or
                 tooltip_rect.top >= host_rect.bottom))
 
+    def _raise_host(self):
+        host = int(self.get_host() or 0)
+        if not host:
+            return False
+        ex_style = (
+            user32.GetWindowLongPtrW(host, GWL_EXSTYLE) & 0xFFFFFFFF)
+        insert_after = HWND_TOP if ex_style & WS_EX_TOPMOST else -1
+        return bool(user32.SetWindowPos(
+            host, insert_after, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+
     def _tooltip_is_above_host(self, tooltip, host):
         """沿 GW_HWNDPREV 链只判断当前 tooltip 是否仍压在镜头上方。"""
         current = user32.GetWindow(host, GW_HWNDPREV)
@@ -3895,9 +3907,7 @@ class TooltipHitThroughGuard:
             fast_result = None
             fast_started = time.perf_counter()
             if overlap:
-                fast_result = bool(user32.SetWindowPos(
-                    self.get_host(), -1, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+                fast_result = self._raise_host()
             fast_us = (time.perf_counter() - fast_started) * 1_000_000
             host = int(self.get_host() or 0)
             _log_dropdown(
@@ -3935,9 +3945,7 @@ class TooltipHitThroughGuard:
         if not host:
             return False
         started = time.perf_counter()
-        result = bool(user32.SetWindowPos(
-            host, -1, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+        result = self._raise_host()
         _log_dropdown(
             f"POINTER {_POINTER_EVENT_NAMES.get(message, hex(message))} "
             f"result={result} pos=({point.x},{point.y}) "
@@ -3965,9 +3973,7 @@ class TooltipHitThroughGuard:
             if (not self._tooltip_overlaps_host(tooltip) or
                     not self._tooltip_is_above_host(tooltip, host)):
                 continue
-            result = bool(user32.SetWindowPos(
-                host, -1, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+            result = self._raise_host()
             _log_dropdown(
                 f"FALLBACK RISE hwnd=0x{tooltip:X} result={result} "
                 f"checked={len(pending)} "
