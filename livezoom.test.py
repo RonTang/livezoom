@@ -773,6 +773,13 @@ def _is_tooltip_window(hwnd):
 
 _OFFICE_PROCESS_NAMES = {"winword.exe", "wps.exe"}
 _OFFICE_PROCESS_CACHE = {}
+_WORD_MENU_EVENT_IDS = {
+    0x8004,  # EVENT_OBJECT_REORDER
+    0x8005,  # EVENT_OBJECT_FOCUS
+    0x8006,  # EVENT_OBJECT_SELECTION
+    0x800A,  # EVENT_OBJECT_STATECHANGE
+    0x8013,  # EVENT_OBJECT_INVOKED
+}
 
 
 def _process_exe_name(pid):
@@ -807,6 +814,15 @@ def _window_is_office(hwnd):
     user32.GetWindowTextW(hwnd, title, len(title))
     title_l = title.value.lower()
     return "microsoft word" in title_l or "wps office" in title_l
+
+
+def _window_is_word(hwnd):
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return False
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _process_exe_name(pid.value) == "winword.exe"
 
 
 def _cursor_target_is_office():
@@ -3495,9 +3511,13 @@ class TooltipHitThroughGuard:
         self.click_watch_until = 0.0
         self.click_watch_thread = None
         self.hook = None
+        self.office_hook = None
         self.callback = ctypes.WINFUNCTYPE(
             None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
             wt.DWORD, wt.DWORD)(self._on_event)
+        self.office_callback = ctypes.WINFUNCTYPE(
+            None, wt.HANDLE, wt.DWORD, wt.HWND, ctypes.c_long, ctypes.c_long,
+            wt.DWORD, wt.DWORD)(self._on_office_event)
 
     def _remember_fallback(self, hwnd):
         hwnd = int(hwnd or 0)
@@ -3611,6 +3631,14 @@ class TooltipHitThroughGuard:
                 _log_cursor(f"tooltip 样式恢复失败 hwnd=0x{int(hwnd or 0):X}: {exc}")
         self.modified.discard(hwnd)
 
+    def _on_office_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
+        if event not in _WORD_MENU_EVENT_IDS or not self.is_visible():
+            return
+        hwnd_value = int(hwnd or 0)
+        root = int(user32.GetAncestor(hwnd_value, GA_ROOT) or hwnd_value)
+        if _window_is_word(hwnd_value) or _window_is_word(root):
+            self._raise_host_above_peer()
+
     def _on_event(self, _hook, event, hwnd, _object, _child, _thread, _time):
         if event == 0x8001:  # DESTROY：只清理登记，不访问已销毁窗口样式。
             self._forget_fallback(hwnd)
@@ -3660,9 +3688,14 @@ class TooltipHitThroughGuard:
         self.click_watch_thread.start()
         self.hook = user32.SetWinEventHook(
             0x8000, 0x8003, None, ctypes.cast(self.callback, ctypes.c_void_p), 0, 0, 0)
+        self.office_hook = user32.SetWinEventHook(
+            0x8004, 0x8013, None,
+            ctypes.cast(self.office_callback, ctypes.c_void_p), 0, 0, 0)
         if not self.hook:
             print("[tooltip] WinEventHook 安装失败，保留其余功能", flush=True)
-        return bool(self.hook)
+        if not self.office_hook:
+            print("[office] 子菜单 WinEventHook 安装失败", flush=True)
+        return bool(self.hook and self.office_hook)
 
     def close(self):
         self._clear_click_watch()
@@ -3678,6 +3711,9 @@ class TooltipHitThroughGuard:
         if self.hook:
             user32.UnhookWinEvent(self.hook)
             self.hook = None
+        if self.office_hook:
+            user32.UnhookWinEvent(self.office_hook)
+            self.office_hook = None
 
 
 # ------------------------- WGC 共用的 D3D11 类型 -------------------------
