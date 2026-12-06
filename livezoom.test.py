@@ -617,6 +617,9 @@ _ll_cb_ref = None
 _MOUSE_LL_HOOK = None
 _mouse_ll_cb_ref = None
 WM_MOUSEMOVE = 0x0200
+OFFICE_CLICK_WATCH_SECONDS = 0.200
+OFFICE_MOVE_WATCH_SECONDS = 0.800
+OFFICE_WATCH_INTERVAL_SECONDS = 0.008
 _POINTER_INPUT_EVENTS = {
     WM_MOUSEMOVE,
     0x0201,  # WM_LBUTTONDOWN
@@ -3546,15 +3549,15 @@ class TooltipHitThroughGuard:
         if not self.is_visible() or not _cursor_target_is_office():
             return False
         if message == WM_MOUSEMOVE:
-            self._arm_click_watch()
+            self._arm_click_watch(OFFICE_MOVE_WATCH_SECONDS)
             return True
         result = self._raise_host_above_peer()
-        self._arm_click_watch()
+        self._arm_click_watch(OFFICE_CLICK_WATCH_SECONDS)
         return result
 
-    def _arm_click_watch(self):
+    def _arm_click_watch(self, seconds):
         with self.click_watch_lock:
-            self.click_watch_until = time.perf_counter() + 0.200
+            self.click_watch_until = time.perf_counter() + seconds
         self.click_watch_ready.set()
 
     def _click_watch_loop(self):
@@ -3571,7 +3574,8 @@ class TooltipHitThroughGuard:
                 if self.is_visible():
                     self._raise_host_above_peer()
                 self.click_watch_stop.wait(
-                    min(0.008, max(0.0, deadline - now)))
+                    min(OFFICE_WATCH_INTERVAL_SECONDS,
+                        max(0.0, deadline - now)))
 
     def _make_hit_through(self, hwnd):
         class_name = (wt.WCHAR * 256)()
