@@ -754,7 +754,7 @@ _LL_HOOK = None
 _ll_cb_ref = None
 _MOUSE_LL_HOOK = None
 _mouse_ll_cb_ref = None
-OFFICE_WATCH_INTERVAL_SECONDS = 0.008
+OFFICE_WATCH_INTERVAL_SECONDS = 0.002
 _POINTER_INPUT_EVENTS = {
     0x0201,  # WM_LBUTTONDOWN
     0x0202,  # WM_LBUTTONUP
@@ -1482,10 +1482,10 @@ class AsyncWindowFilter:
                 target.view[ti:ti + row_bytes] = source.view[si:si + row_bytes]
 
     def apply(self, raw, x, y, w, h, lens_hwnd):
-        """用后台完整重建帧覆盖镜头区域；按行复制，不做逐像素 Python 运算。"""
+        """背景完整覆盖时替换镜头区域；覆盖不足时返回 False，丢弃本次合成帧。"""
         lr = wt.RECT()
         if not user32.GetWindowRect(lens_hwnd, ctypes.byref(lr)):
-            return
+            return True
         # WGC 提供的是整屏最新帧，直到 apply 时才按当前截区裁切；
         # 拖动中帧里的镜头可能仍位于前一两个像素/帧的位置。遮挡区必须留边，
         # 否则旧帧多出的红边会从当前窗口矩形外侧漏出来。
@@ -1497,59 +1497,16 @@ class AsyncWindowFilter:
         left = max(x, mask_left); top = max(y, mask_top)
         right = min(x + w, mask_right); bottom = min(y + h, mask_bottom)
         if left >= right or top >= bottom:
-            return
+            return True
         raw_view = memoryview(raw)
         with self._lock:
             front, rect = self._front, self._front_rect
             if front is None:
-                return
+                return True
             covered = (rect[0] <= left and rect[1] <= top and
                        rect[2] >= right and rect[3] >= bottom)
             if not covered:
-                # 拖动方向不同，最新背景帧可能只覆盖镜头旧位置的一部分。
-                # 先用背景帧相对镜头中心对齐兜底，随后再用世界坐标覆盖精确区域，
-                # 避免缺口的预涂黑色在向左拖动时从左侧露出来。
-                blank = b"\x00\x00\x00\xff" * (right - left)
-                for sy in range(top - y, bottom - y):
-                    start = (sy * w + left - x) * 4
-                    raw_view[start:start + len(blank)] = blank
-                mask_w = mask_right - mask_left
-                mask_h = mask_bottom - mask_top
-                snap_left = mask_left - (front.w - mask_w) // 2
-                snap_top = mask_top - (front.h - mask_h) // 2
-                snap_right = snap_left + front.w
-                snap_bottom = snap_top + front.h
-                for sy in range(top, bottom):
-                    src_y = clamp(sy - snap_top, 0, front.h - 1)
-                    src_row = src_y * front.w * 4
-                    di = ((sy - y) * w + left - x) * 4
-                    if right <= snap_left:
-                        edge = bytes(front.view[src_row:src_row + 4])
-                        raw_view[di:di + (right - left) * 4] = \
-                            edge * (right - left)
-                    elif left >= snap_right:
-                        edge = bytes(front.view[src_row + (front.w - 1) * 4:
-                                                src_row + front.w * 4])
-                        raw_view[di:di + (right - left) * 4] = \
-                            edge * (right - left)
-                    else:
-                        valid_left = max(left, snap_left)
-                        valid_right = min(right, snap_right)
-                        if valid_left < valid_right:
-                            si = src_row + (valid_left - snap_left) * 4
-                            ti = di + (valid_left - left) * 4
-                            raw_view[ti:ti + (valid_right - valid_left) * 4] = \
-                                front.view[si:si + (valid_right - valid_left) * 4]
-                        if left < valid_left:
-                            edge = bytes(front.view[src_row:src_row + 4])
-                            raw_view[di:di + (valid_left - left) * 4] = \
-                                edge * (valid_left - left)
-                        if valid_right < right:
-                            edge = bytes(front.view[src_row + (front.w - 1) * 4:
-                                                    src_row + front.w * 4])
-                            raw_view[di + (valid_right - left) * 4:
-                                     di + (right - left) * 4] = \
-                                edge * (right - valid_right)
+                return False
             left = max(left, rect[0]); top = max(top, rect[1])
             right = min(right, rect[2]); bottom = min(bottom, rect[3])
             if left < right and top < bottom:
@@ -1558,6 +1515,7 @@ class AsyncWindowFilter:
                     si = (sy * front.w + left - rect[0]) * 4
                     di = ((sy + rect[1] - y) * w + left - x) * 4
                     raw_view[di:di + row_bytes] = front.view[si:si + row_bytes]
+        return True
 
 
 def _cursor_scheme_signature():
@@ -1568,15 +1526,23 @@ def _cursor_scheme_signature():
             return tuple(winreg.EnumValue(key, i)[:2] for i in range(count))
     except OSError:
         return None
-def _load_system_cursor_file(cursor_id, width, height):
+def _system_cursor_file_path(cursor_id):
+    name = SYSTEM_CURSOR_NAMES.get(cursor_id)
+    if name is None:
+        return None
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Cursors") as key:
-            path = winreg.QueryValueEx(key, SYSTEM_CURSOR_NAMES[cursor_id])[0]
+            path = winreg.QueryValueEx(key, name)[0]
     except OSError:
         return None
+    return os.path.expandvars(path) if path else None
+
+
+def _load_system_cursor_file(cursor_id, width, height):
+    path = _system_cursor_file_path(cursor_id)
     if not path:
         return None
-    return user32.LoadImageW(None, os.path.expandvars(path), 2, width, height, 0x10)
+    return user32.LoadImageW(None, path, 2, width, height, 0x10)
 
 
 class CursorCtx:
@@ -2158,6 +2124,7 @@ class _RecordingCursorFactory:
         self.height = max(32, user32.GetSystemMetrics(14))
         self.copies = []
         self.sources = {}
+        self.animation_paths = {}
         stride = ((self.width + 31) // 32) * 4
         and_bits = (wt.BYTE * (stride * self.height))(*([0xFF] * (stride * self.height)))
         xor_bits = (wt.BYTE * (stride * self.height))()
@@ -2186,11 +2153,23 @@ class _RecordingCursorFactory:
             handle = self.sources[handle]
         return handle
 
+    def _copy_source(self, source):
+        path = self.animation_paths.get(source)
+        if path:
+            handle = user32.LoadImageW(
+                None, path, 2, self.width, self.height, 0x10)
+            if handle:
+                return handle
+        return user32.CopyIcon(source)
+
     def copy(self, source):
         if not source:
             raise ValueError("cursor source unavailable")
         source = self.base_source(source)
-        return self._own(user32.CopyIcon(source), source)
+        return self._own(self._copy_source(source), source)
+
+    def system_copy(self, source):
+        return self._copy_source(self.base_source(source))
 
     def transparent_copy(self):
         return self.copy(self.transparent)
@@ -2200,6 +2179,7 @@ class _RecordingCursorFactory:
             user32.DestroyCursor(handle)
         self.copies.clear()
         self.sources.clear()
+        self.animation_paths.clear()
         if self.transparent:
             user32.DestroyCursor(self.transparent)
             self.transparent = None
@@ -2216,10 +2196,25 @@ class _RecordingSystemCursorGuard:
         self.prepared_transparent = {}
         self.transparent_roles = {}
         self.dirty = set()
+        self._scheme_poll = 0.0
+        self._scheme_signature = _cursor_scheme_signature()
 
     @property
     def active(self):
         return bool(self.dirty)
+
+    def poll_scheme(self, interval=0.25):
+        now = time.perf_counter()
+        if now - self._scheme_poll < interval:
+            return False
+        self._scheme_poll = now
+        signature = _cursor_scheme_signature()
+        if signature is None:
+            return False
+        changed = (self._scheme_signature is not None and
+                   signature != self._scheme_signature)
+        self._scheme_signature = signature
+        return changed
 
     def _capture(self):
         if self.originals:
@@ -2228,7 +2223,16 @@ class _RecordingSystemCursorGuard:
             handle = user32.LoadCursorW(None, ctypes.cast(role, wt.LPCWSTR))
             if not handle:
                 continue
-            source = user32.CopyIcon(handle)
+            path = _system_cursor_file_path(role)
+            source = None
+            if path and path.lower().endswith(".ani"):
+                source = _load_system_cursor_file(
+                    role, self.factory.width, self.factory.height)
+                if source:
+                    self.factory.animation_paths[handle] = path
+                    self.factory.animation_paths[source] = path
+            if not source:
+                source = user32.CopyIcon(handle)
             if source:
                 self.originals[handle] = source
                 self.original_roles[int(handle)] = role
@@ -2298,7 +2302,7 @@ class _RecordingSystemCursorGuard:
             info_before = CURSORINFO()
             info_before.cbSize = ctypes.sizeof(info_before)
             user32.GetCursorInfo(ctypes.byref(info_before))
-            restored = user32.CopyIcon(source)
+            restored = self.factory.system_copy(source)
             if restored and user32.SetSystemCursor(restored, role):
                 self.dirty.remove(role)
                 for handle, mapped_role in list(self.transparent_roles.items()):
@@ -2361,7 +2365,10 @@ class _RecordingSystemCursorGuard:
             for handle in self.prepared_transparent.values():
                 user32.DestroyCursor(handle)
             self.prepared_transparent.clear()
+            for handle in self.originals:
+                self.factory.animation_paths.pop(handle, None)
             for source in set(self.originals.values()):
+                self.factory.animation_paths.pop(source, None)
                 user32.DestroyCursor(source)
             self.originals.clear()
             self.original_roles.clear()
@@ -3083,11 +3090,11 @@ class _RecordingEdgeProxy:
             return
         tag = f"arm-{self.transition_count + 1}"
         try:
+            self.system_guard.prepare()
             real = _recording_cursor_info(tag + "-before")
             source = self._visible_cursor_source(real.hCursor, self.cursor_source)
             self.set_cursor_override(source)
             frames = [self.factory.copy(source), self.factory.transparent_copy()]
-            self.system_guard.prepare()
             self._show_proxy(frames[0], tag, show=True, hit=False, watch_entry=True)
             self.prepared_frames = frames
             self.armed = True
@@ -3690,6 +3697,10 @@ class RecordingCursorGuard:
                     lab.attach_zone(_LensZone(snapshot))
                 _recording_pump_messages(0)
                 try:
+                    if (not lab.inside and not lab.system_guard.active and
+                            lab.system_guard.poll_scheme()):
+                        lab.disarm_zone("系统指针方案变化")
+                        lab.system_guard.close()
                     if not lab.proxy_enabled:
                         if lab.inside:
                             lab.leave_zone()
@@ -6266,8 +6277,9 @@ def main():
                           time.sleep(0.005)   # 首帧未至；主路径不再回退 GDI BitBlt
                           continue
                       # grab 返回独立的扁平 BGRA 字节串，无需 reshape 或额外转换。
-                      if overlap:
-                          window_filter.apply(raw, x, y, w, h, get_host())
+                      if overlap and not window_filter.apply(raw, x, y, w, h, get_host()):
+                          time.sleep(0.005)   # 等后台背景覆盖当前镜头矩形，不发布错位残影帧
+                          continue
                       # 非边缘时 cur-x/y 恒为截区中心；动画只更新 sprite 图像。
                       cursor_ctx.composite(raw, x, y, w, h, cur.x, cur.y)
                       capture_source = wgc
