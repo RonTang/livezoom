@@ -3328,10 +3328,7 @@ class _RecordingEdgeProxy:
                                sync_after_nudge=True, wait_cursor_event=True)
             self._log_cursor_state(tag + "-visible-notified")
             parked_visible = visible_handle
-            visible_started = time.perf_counter()
-            visible_remaining = EXIT_VISIBLE_HOLD - (time.perf_counter() - visible_started)
-            if visible_remaining > 0:
-                _recording_pump_messages(visible_remaining)
+            _recording_pump_messages(EXIT_VISIBLE_HOLD)
             self.mag_hide(False)
             self._log_cursor_state(tag + "-visible-hold-done")
             _log_cursor(f"离开可见恢复完成：{(time.perf_counter() - leave_started) * 1000:.1f}ms")
@@ -4897,20 +4894,23 @@ def encode_frame(raw, state):
     """raw: 直接 base64 BGRA；deflate: zlib L1（零依赖，JS 用原生 DecompressionStream 解）；
     auto: 前 10 帧探测压缩率，均值 >0.67 用 raw，否则 deflate。返回 (mode, payload)。"""
     mode = CFG["encode"]
+    compressed = None
     if mode == "auto":
         if state["probe_n"] >= 900:   # 周期性重探：内容类型可能已变（桌面->视频等）
             state["probe_n"] = 0
             state["probe_ratio"] = 0.0
-        if state["probe_n"] < 10:
-            state["probe_n"] += 1
-            comp = zlib.compress(raw, 1)
-            state["probe_ratio"] += len(comp) / len(raw)
+        state["probe_n"] += 1
+        if state["probe_n"] <= 10:
+            compressed = zlib.compress(raw, 1)
+            state["probe_ratio"] += len(compressed) / len(raw)
             if state["probe_n"] == 10:
                 state["mode"] = "deflate" if state["probe_ratio"] / 10 < 0.67 else "raw"
                 print(f"[encode] probe done, ratio={state['probe_ratio']/10:.2f}, mode={state['mode']}")
         mode = state["mode"]
     if mode == "deflate":
-        return "deflate", base64.b64encode(zlib.compress(raw, 1)).decode("ascii")
+        if compressed is None:
+            compressed = zlib.compress(raw, 1)
+        return "deflate", base64.b64encode(compressed).decode("ascii")
     return "raw", base64.b64encode(raw).decode("ascii")
 
 def clamp(v, lo, hi):
@@ -4986,14 +4986,7 @@ def foreground_is_ppt_fullscreen():
         return False
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    proc = kernel32.OpenProcess(0x1000, False, pid.value)   # PROCESS_QUERY_LIMITED_INFORMATION
-    exe = ""
-    if proc:
-        name = (wt.WCHAR * 260)()
-        size = wt.DWORD(260)
-        kernel32.QueryFullProcessImageNameW(proc, 0, name, ctypes.byref(size))
-        kernel32.CloseHandle(proc)
-        exe = name.value.rsplit("\\", 1)[-1].lower()
+    exe = _process_exe_name(pid.value)
     if exe not in PPT_PROCESSES:
         return False
     rc_win = wt.RECT()
@@ -5371,6 +5364,20 @@ const NIS = (function() {
   let pEdge = null, pScale = null, preFbo = null;
   let srcTex = null, yTex = null, edgeTex = null, coefScaler = null, coefUSM = null;
   let vbo = null;
+  const attribLocations = new Map();
+  const uniformLocations = new Map();
+  function attribLoc(p, name) {
+    let locations = attribLocations.get(p);
+    if (!locations) attribLocations.set(p, locations = new Map());
+    if (!locations.has(name)) locations.set(name, gl.getAttribLocation(p, name));
+    return locations.get(name);
+  }
+  function uniformLoc(p, name) {
+    let locations = uniformLocations.get(p);
+    if (!locations) uniformLocations.set(p, locations = new Map());
+    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(p, name));
+    return locations.get(name);
+  }
   if (ok) {
     canvas.addEventListener('webglcontextlost', function(e) {
       e.preventDefault(); ok = false; error = 'WebGL context lost';
@@ -5399,7 +5406,7 @@ const NIS = (function() {
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   }
   function draw(p) {
-    const loc = gl.getAttribLocation(p, 'aPos');
+    const loc = attribLoc(p, 'aPos');
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.enableVertexAttribArray(loc);
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -5408,7 +5415,7 @@ const NIS = (function() {
   function bindTex(unit, texture, p, name) {
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.uniform1i(gl.getUniformLocation(p, name), unit);
+    gl.uniform1i(uniformLoc(p, name), unit);
   }
   function setConfig(p, w, h) {
     const sharpness = 0.5;
@@ -5434,10 +5441,10 @@ const NIS = (function() {
       uSharpLimitMin: limitMin,
       uSharpLimitScale: limitMax - limitMin
     };
-    for (const name in values) gl.uniform1f(gl.getUniformLocation(p, name), values[name]);
-    gl.uniform2f(gl.getUniformLocation(p, 'uSrcSize'), w, h);
-    gl.uniform2f(gl.getUniformLocation(p, 'uDstSize'), D, D);
-    gl.uniform2f(gl.getUniformLocation(p, 'uScale'), w / D, h / D);
+    for (const name in values) gl.uniform1f(uniformLoc(p, name), values[name]);
+    gl.uniform2f(uniformLoc(p, 'uSrcSize'), w, h);
+    gl.uniform2f(uniformLoc(p, 'uDstSize'), D, D);
+    gl.uniform2f(uniformLoc(p, 'uScale'), w / D, h / D);
   }
   return {
     get ok() { return ok && !!pEdge && !!pScale && !!preFbo; },
@@ -5601,6 +5608,20 @@ const GLZ = (function() {
   let srcTex = null, texV = null, texB1 = null, texB2 = null;
   let fboV = null, fboB1 = null, fboB2 = null;
   let vbo = null;
+  const attribLocations = new Map();
+  const uniformLocations = new Map();
+  function attribLoc(p, name) {
+    let locations = attribLocations.get(p);
+    if (!locations) attribLocations.set(p, locations = new Map());
+    if (!locations.has(name)) locations.set(name, gl.getAttribLocation(p, name));
+    return locations.get(name);
+  }
+  function uniformLoc(p, name) {
+    let locations = uniformLocations.get(p);
+    if (!locations) uniformLocations.set(p, locations = new Map());
+    if (!locations.has(name)) locations.set(name, gl.getUniformLocation(p, name));
+    return locations.get(name);
+  }
   function makeTex(w, h, internal) {
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
@@ -5636,7 +5657,7 @@ const GLZ = (function() {
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   }
   function draw(p) {
-    const loc = gl.getAttribLocation(p, 'aPos');
+    const loc = attribLoc(p, 'aPos');
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.enableVertexAttribArray(loc);
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -5647,10 +5668,10 @@ const GLZ = (function() {
     gl.viewport(0, 0, dw, dh);
     gl.useProgram(p);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.uniform1i(gl.getUniformLocation(p, 'uSrc'), 0);
-    gl.uniform2f(gl.getUniformLocation(p, 'uSrcSize'), sw, sh);
-    gl.uniform2f(gl.getUniformLocation(p, 'uDstSize'), dw, dh);
-    const du = gl.getUniformLocation(p, 'uDir');
+    gl.uniform1i(uniformLoc(p, 'uSrc'), 0);
+    gl.uniform2f(uniformLoc(p, 'uSrcSize'), sw, sh);
+    gl.uniform2f(uniformLoc(p, 'uDstSize'), dw, dh);
+    const du = uniformLoc(p, 'uDir');
     if (du) gl.uniform2f(du, dx, dy);
     draw(p);
   }
@@ -5669,11 +5690,11 @@ const GLZ = (function() {
       gl.viewport(0, 0, D, D);
       gl.useProgram(pUsm);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texV);
-      gl.uniform1i(gl.getUniformLocation(pUsm, 'uOrig'), 0);
+      gl.uniform1i(uniformLoc(pUsm, 'uOrig'), 0);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texB2);
-      gl.uniform1i(gl.getUniformLocation(pUsm, 'uBlur'), 1);
-      gl.uniform1f(gl.getUniformLocation(pUsm, 'uAmount'), 0.6);
-      gl.uniform1f(gl.getUniformLocation(pUsm, 'uThresh'), 2.0 / 255.0);
+      gl.uniform1i(uniformLoc(pUsm, 'uBlur'), 1);
+      gl.uniform1f(uniformLoc(pUsm, 'uAmount'), 0.6);
+      gl.uniform1f(uniformLoc(pUsm, 'uThresh'), 2.0 / 255.0);
       draw(pUsm);
       if (!_rp || _rp.length !== D * D * 4) _rp = new Uint8Array(D * D * 4);
       gl.readPixels(0, 0, D, D, gl.RGBA, gl.UNSIGNED_BYTE, _rp);
@@ -5963,7 +5984,7 @@ def main():
     frame_evt = threading.Event()   # resize/调倍数后请求立即补一帧（不等低频间隔）
     last_pos = None            # 光标静止降频：上次抓取时的光标位置
     last_grab = 0.0            # 上次抓取时刻
-    prev_frame = None          # 上一帧副本，供哨兵随机化对比
+    prev_frame = None          # 上一帧独立缓冲，供哨兵随机化对比
     hot_blocks = {}            # 变化热度 {块索引: 热度}：热区多投采样点，冷却衰减
     hot_grid = [0]             # 上次哨兵 grid（块布局变则热度表失效）
     system_cursor_hidden = False
@@ -6414,7 +6435,7 @@ def main():
                       if prev_frame is not None and len(prev_frame) != len(raw):
                           hot_blocks.clear()   # 截区尺寸变化，旧热度对应的块布局失效
                       if not identical:
-                          prev_frame = bytes(raw)
+                          prev_frame = raw   # WGC 每帧返回独立缓冲，后续仅读取，无需再复制整帧
                       if identical and not force:
                           last_pos = (cur.x, cur.y)
                           last_grab = now
