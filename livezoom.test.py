@@ -473,7 +473,7 @@ from pyminiwebview_helpers import call_js
 
 # ------------------------- 配置 -------------------------
 DMIN = 150                     # 可见区域最小宽度/直径（物理像素）
-DMAX = 800                     # 窗口物理尺寸（固定不变）；可见区域尺寸由 CFG["diameter"] 经 CSS 缩放
+DMAX = 800                     # 普通模式宿主窗口尺寸；可见区域由 CFG["diameter"] 经 CSS 缩放
 
 CFG = {
     "diameter": 800,            # 圆形直径或矩形宽度（物理像素）：150~800，经 transform 缩放实现
@@ -1371,7 +1371,10 @@ class AsyncWindowFilter:
                 try:
                     rc = wt.RECT()
                     if user32.GetWindowRect(self.get_host(), ctypes.byref(rc)) and rc.right > rc.left and rc.bottom > rc.top:
-                        pad = max(0, int(CFG.get("filter_margin", 192))) if self.fast else 0
+                        oversized_host = (rc.right - rc.left > DMAX or
+                                          rc.bottom - rc.top > DMAX)
+                        pad = (max(0, int(CFG.get("filter_margin", 192)))
+                               if self.fast and not oversized_host else 0)
                         rect = (rc.left - pad, rc.top - pad,
                                 rc.right + pad, rc.bottom + pad)
                         captured = mag.grab(rect) if mag.ok else None
@@ -4915,12 +4918,12 @@ def clamp(v, lo, hi):
 
 
 def lens_dimensions(diameter, shape="circle", rect_height=None):
-    """返回可见区域的物理像素尺寸；矩形高度未指定时默认按 16:9 计算。"""
-    d = clamp(int(diameter), DMIN, DMAX)
+    """返回可见区域的物理像素尺寸；普通入口限制 DMAX，全屏入口可超过。"""
+    d = max(DMIN, int(diameter))
     if shape == "rectangle":
         if rect_height is None:
             return d, max(1, round(d * 9 / 16))
-        return d, clamp(int(rect_height), 1, DMAX)
+        return d, max(1, int(rect_height))
     return d, d
 
 
@@ -5704,7 +5707,7 @@ body {{ position:relative; }}
          position:absolute; left:0; top:0; bottom:0; margin:auto 0;
          box-sizing:border-box; cursor:default; transform-origin:center center;
          transform:scale({scale});   /* 首屏就应用 CFG 尺寸，不能等第一次滚轮才初始化 */
-         border:{bw}px {bs} {bc}; }}   /* resize 走 transform 缩放（见 resize_lens），几何不动无残影 */
+         border:{bw}px {bs} {bc}; }}   /* 普通 resize 走 transform 缩放；全屏由单独入口管理 */
 #view {{ position:absolute; inset:0; width:100%; height:100%; }}
 </style></head><body>
 <div id="lens"><canvas id="view" width="{d}" height="{d}"></canvas></div>
@@ -5717,20 +5720,29 @@ const NIS_EDGE_FS_GLSL = {nis_edge};
 const NIS_SCALE_FS_GLSL = {nis_scale};
 const NIS_COEF_SCALER_B64 = {nis_coef_scaler};
 const NIS_COEF_USM_B64 = {nis_coef_usm};
-const D = {d};   // 固定为窗口尺寸，不再随滚轮变（直径用 CSS transform 缩放，窗口几何不动）
+const D = {d};   // Canvas 与普通宿主的基准尺寸；全屏仅改变宿主和 CSS 输出尺寸
 let lensShape = {shape};
 const src = document.createElement('canvas');   // 原始尺寸离屏画布
 const srcCtx = src.getContext('2d');
 const ctx = document.getElementById('view').getContext('2d');
 let lastId = 0;
-function setSize(width, height, shape) {{
+let screenPixelSize = false;
+function setSize(width, height, shape, screenSized) {{
   const lens = document.getElementById('lens');
-  lens.style.transform = 'scale(' + width / D + ')';
-  lens.style.height = shape === 'rectangle' ? height / width * 100 + '%' : '100%';
+  screenPixelSize = !!screenSized;
+  const outputWidth = screenPixelSize ? width : D;
+  const outputHeight = screenPixelSize ? height : D;
+  const smoothing = ctx.imageSmoothingEnabled;
+  if (ctx.canvas.width !== outputWidth) ctx.canvas.width = outputWidth;
+  if (ctx.canvas.height !== outputHeight) ctx.canvas.height = outputHeight;
+  ctx.imageSmoothingEnabled = smoothing;
+  lens.style.transform = screenSized ? 'none' : 'scale(' + width / D + ')';
+  lens.style.height = screenSized ? '100%' :
+    (shape === 'rectangle' ? height / width * 100 + '%' : '100%');
 }}
-function setShape(shape, width, height) {{
+function setShape(shape, width, height, screenSized) {{
   lensShape = shape;
-  setSize(width, height, shape);
+  setSize(width, height, shape, screenSized);
   document.getElementById('lens').style.borderRadius = shape === 'rectangle' ? '0' : '50%';
 }}
 {glz_js}
@@ -5742,8 +5754,8 @@ function lensCenter() {{              // 可见区域（lens 元素）的真实�
   const lc = document.getElementById('lens').getBoundingClientRect();
   const cc = ctx.canvas.getBoundingClientRect();
   return {{
-    x: (lc.left + lc.width / 2 - cc.left) / cc.width * D,
-    y: (lc.top + lc.height / 2 - cc.top) / cc.height * D
+    x: (lc.left + lc.width / 2 - cc.left) / cc.width * ctx.canvas.width,
+    y: (lc.top + lc.height / 2 - cc.top) / cc.height * ctx.canvas.height
   }};
 }}
 function drawMarker() {{
@@ -5756,7 +5768,7 @@ function drawMarker() {{
 function drawSrc(source) {{
   ctx.imageSmoothingQuality = 'high';   // smoothing 开关由 setSmoothing 统一控制
   ctx.globalCompositeOperation = 'copy';
-  ctx.drawImage(source, 0, 0, D, D);   // 整帧替换，不与上一帧光标像素混合
+  ctx.drawImage(source, 0, 0, ctx.canvas.width, ctx.canvas.height);   // 整帧替换，不混合旧光标
   ctx.globalCompositeOperation = 'source-over';
   drawMarker();
 }}
@@ -5771,10 +5783,12 @@ function getImg(w, h) {{   // ImageData 复用：每帧 new ImageData 是 GC 压
 }}
 function routeFrameImg(id, img, w, h) {{
   let out = null;
-  if (lastSc === 'gllanczos' && GLZ.ok) out = GLZ.render(img, w, h);
-  if (lastSc === 'nis' && NIS.ok) out = NIS.render(img, w, h);
-  if (!out && lastSc !== 'gllanczos' && GLZ.ok) out = GLZ.render(img, w, h);
-  if (!out && lastSc !== 'nis' && NIS.ok) out = NIS.render(img, w, h);
+  if (!screenPixelSize) {{
+    if (lastSc === 'gllanczos' && GLZ.ok) out = GLZ.render(img, w, h);
+    if (lastSc === 'nis' && NIS.ok) out = NIS.render(img, w, h);
+    if (!out && lastSc !== 'gllanczos' && GLZ.ok) out = GLZ.render(img, w, h);
+    if (!out && lastSc !== 'nis' && NIS.ok) out = NIS.render(img, w, h);
+  }}
   if (out) {{
     if (src.width !== D || src.height !== D) {{ src.width = D; src.height = D; }}
     srcCtx.putImageData(out, 0, 0);   // 同步回读结果，不依赖 GL canvas 呈现
@@ -5823,7 +5837,7 @@ function setBorder(w, style, color) {{
   document.getElementById('lens').style.border =
     w > 0 ? w + 'px ' + style + ' ' + color : 'none';
 }}
-// ---- Alt 交互：滚轮调倍数；右键调圆形直径或矩形独立宽高；左键拖动窗口 ----
+// ---- Alt 交互：滚轮调倍数；右键调尺寸；左键拖动；左键双击切换屏幕尺寸 ----
 (function() {{
   const lens = document.getElementById('lens');
   lens.addEventListener('wheel', function(e) {{
@@ -5832,6 +5846,8 @@ function setBorder(w, style, color) {{
     window.zoom_by(e.deltaY > 0 ? -0.25 : 0.25);   // 上滚=放大
   }}, {{passive: false}});
   let gesture = null;
+  let lastLeftDown = 0;
+  const doubleClickMs = {double_click_ms};
   function endGesture(pointerId) {{
     if (!gesture || (pointerId !== undefined && gesture.id !== pointerId)) return;
     const id = gesture.id;
@@ -5841,6 +5857,16 @@ function setBorder(w, style, color) {{
   lens.addEventListener('pointerdown', function(e) {{
     if (!e.altKey || (e.button !== 0 && e.button !== 2)) return;
     endGesture();   // 新按键总是丢弃上一种手势，避免丢失 pointerup 后串台
+    if (e.button === 0) {{
+      const now = performance.now();
+      const isDouble = now - lastLeftDown <= doubleClickMs;
+      lastLeftDown = isDouble ? 0 : now;
+      if (isDouble) {{
+        window.toggle_screen_lens();
+        e.preventDefault();
+        return;
+      }}
+    }}
     if (e.button === 2) {{
       gesture = {{
         kind: 'resize', button: 2, id: e.pointerId,
@@ -5895,6 +5921,7 @@ function setBorder(w, style, color) {{
   lens.addEventListener('contextmenu', function(e) {{ if (e.altKey) e.preventDefault(); }});
 }})();
 </script></body></html>""".format(d=DMAX, bw=cfg["border_width"], marker=cfg["marker"],
+                                   double_click_ms=user32.GetDoubleClickTime(),
                                    shape=json.dumps(cfg.get("shape", "circle")),
                                    shape_height=shape_height, shape_radius=shape_radius,
                                    scale=lens_w / DMAX,
@@ -5947,6 +5974,7 @@ def main():
     cursor_hide_event = threading.Event()
     renderer_available = {"gllanczos": False, "nis": False}
     renderer_reported = set()
+    screen_lens = {"active": False, "saved": None}
 
     def scale_order():
         order = [name for name in ("gllanczos", "nis") if renderer_available[name]]
@@ -6086,10 +6114,11 @@ def main():
     apply_click_through(True)
 
     def resize_lens(d, rect_height=None):
-        # 尺寸改 CSS transform 缩放：窗口几何（SetWindowPos）完全不动——分层窗口
-        # 画面滞后几何一帧是残影的根源，几何不动则滞后无从谈起。
+        # 普通尺寸调整只改 CSS transform，不动窗口几何；全屏入口单独管理宿主矩形。
         # 内容净放大倍数=zoom，与镜头尺寸无关。lens 元素物理宽度恒为 DMAX*s
         # （WebView2 做不做 DPI 补偿都成立：CSS 尺寸乘 DPI 缩放比后还原），故 s=d/DMAX。
+        if screen_lens["active"]:
+            restore_screen_lens()
         d = clamp(int(d), DMIN, DMAX)
         CFG["diameter"] = d
         if rect_height is not None:
@@ -6103,6 +6132,8 @@ def main():
     def set_lens_shape(shape):
         if shape not in ("circle", "rectangle"):
             return
+        if screen_lens["active"]:
+            restore_screen_lens()
         CFG["shape"] = shape
         width, height = lens_dimensions(
             CFG["diameter"], shape, CFG.get("rect_height"))
@@ -6110,6 +6141,64 @@ def main():
             call_js(view, "setShape", shape, width, height)
             frame_evt.set()
         view.dispatch(_do)
+
+    def restore_screen_lens():
+        saved = screen_lens["saved"]
+        if not screen_lens["active"] or saved is None:
+            return
+        screen_lens["active"] = False
+        screen_lens["saved"] = None
+        print("[lens] 还原屏幕尺寸", flush=True)
+        rect = saved["rect"]
+        user32.SetWindowPos(
+            get_host(), None, rect.left, rect.top,
+            rect.right - rect.left, rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE)
+        CFG["rect_height"] = saved["rect_height"]
+        resize_lens(saved["diameter"], saved["rect_height"])
+        if CFG["shape"] != saved["shape"]:
+            set_lens_shape(saved["shape"])
+        frame_evt.set()
+
+    def toggle_screen_lens():
+        if screen_lens["active"]:
+            restore_screen_lens()
+            return
+        point = wt.POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            return
+        monitor = user32.MonitorFromPoint(point, 1)
+        info = MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(info)
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return
+        bounds = info.rcMonitor
+        width, height = bounds.right - bounds.left, bounds.bottom - bounds.top
+        if width < DMIN or height < 1:
+            return
+        current = wt.RECT()
+        if not user32.GetWindowRect(get_host(), ctypes.byref(current)):
+            return
+        screen_lens["saved"] = {
+            "rect": current,
+            "diameter": CFG["diameter"],
+            "rect_height": CFG.get("rect_height"),
+            "shape": CFG["shape"],
+        }
+        if not user32.SetWindowPos(
+                get_host(), None, bounds.left, bounds.top, width, height,
+                SWP_NOZORDER | SWP_NOACTIVATE):
+            screen_lens["saved"] = None
+            return
+        screen_lens["active"] = True
+        CFG.update(shape="rectangle", diameter=width, rect_height=height)
+        print(f"[lens] 屏幕尺寸 {width}x{height}", flush=True)
+        def _do():
+            call_js(view, "setShape", "rectangle", width, height, True)
+            frame_evt.set()
+        view.dispatch(_do)
+
+    win.bridge.expose(toggle_screen_lens, name="toggle_screen_lens")
 
     def clamp_zoom(z):
         return max(1.0, min(3.0, float(z)))   # 上限统一 3x：托盘、滚轮和 bridge 共用
@@ -6162,6 +6251,8 @@ def main():
 
     def drag_to():
         # 直接读取 Per-Monitor V2 物理坐标，跨不同 DPI 屏幕时不使用 CSS/DIP 换算。
+        if screen_lens["active"]:
+            return
         pt = wt.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
         virtual_x, virtual_y = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
