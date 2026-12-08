@@ -1498,7 +1498,7 @@ class AsyncWindowFilter:
         """背景完整覆盖时替换镜头区域；覆盖不足时返回 False，丢弃本次合成帧。"""
         lr = wt.RECT()
         if not user32.GetWindowRect(lens_hwnd, ctypes.byref(lr)):
-            return True
+            return False
         # WGC 提供的是整屏最新帧，直到 apply 时才按当前截区裁切；
         # 拖动中帧里的镜头可能仍位于前一两个像素/帧的位置。遮挡区必须留边，
         # 否则旧帧多出的红边会从当前窗口矩形外侧漏出来。
@@ -1515,7 +1515,7 @@ class AsyncWindowFilter:
         with self._lock:
             front, rect = self._front, self._front_rect
             if front is None:
-                return True
+                return False
             covered = (rect[0] <= left and rect[1] <= top and
                        rect[2] >= right and rect[3] >= bottom)
             if not covered:
@@ -5462,6 +5462,7 @@ const NIS = (function() {
     get error() { return error || 'initialization failed'; },
     render(imgData, w, h) {
       if (!this.ok) return null;
+      if (gl.isContextLost()) { ok = false; return null; }
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, srcTex);
@@ -5484,6 +5485,9 @@ const NIS = (function() {
       draw(pScale);
       if (!_rp || _rp.length !== D * D * 4) _rp = new Uint8Array(D * D * 4);
       gl.readPixels(0, 0, D, D, gl.RGBA, gl.UNSIGNED_BYTE, _rp);
+      const error = gl.getError();
+      if (gl.isContextLost()) { ok = false; return null; }
+      if (error !== gl.NO_ERROR) return null;
       const out = _outImg(), o = out.data;
       for (let y = 0; y < D; y++) {
         const sp = (D - 1 - y) * D * 4;
@@ -5690,6 +5694,7 @@ const GLZ = (function() {
     get ok() { return ok && !!pLanc && !!pGauss && !!pUsm; },
     render(imgData, w, h) {
       if (!this.ok) return null;
+      if (gl.isContextLost()) { ok = false; return null; }
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcTex);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, imgData.data);
@@ -5709,6 +5714,9 @@ const GLZ = (function() {
       draw(pUsm);
       if (!_rp || _rp.length !== D * D * 4) _rp = new Uint8Array(D * D * 4);
       gl.readPixels(0, 0, D, D, gl.RGBA, gl.UNSIGNED_BYTE, _rp);
+      const error = gl.getError();
+      if (gl.isContextLost()) { ok = false; return null; }
+      if (error !== gl.NO_ERROR) return null;
       const out = _outImg(), o = out.data;
       for (let y = 0; y < D; y++) {
         const sp = (D - 1 - y) * D * 4;
