@@ -913,10 +913,10 @@ def _is_tooltip_window(hwnd):
         "Qt5QWindowToolTipSaveBits")
 
 
-_OFFICE_PROCESS_NAMES = {"winword.exe", "wps.exe"}
+_OFFICE_PROCESS_NAMES = {"winword.exe", "wps.exe", "excel.exe"}
 _OFFICE_PROCESS_CACHE = {}
 _PROCESS_CACHE_TTL_SECONDS = 5.0
-_WORD_MENU_EVENT_IDS = {
+_OFFICE_MENU_EVENT_IDS = {
     0x8004,  # EVENT_OBJECT_REORDER
     0x8005,  # EVENT_OBJECT_FOCUS
     0x8006,  # EVENT_OBJECT_SELECTION
@@ -924,7 +924,7 @@ _WORD_MENU_EVENT_IDS = {
     0x800B,  # EVENT_OBJECT_LOCATIONCHANGE
     0x8013,  # EVENT_OBJECT_INVOKED
 }
-_WORD_EVENT_NAMES = {
+_OFFICE_EVENT_NAMES = {
     0x8004: "REORDER",
     0x8005: "FOCUS",
     0x8006: "SELECTION",
@@ -992,7 +992,8 @@ def _window_is_office(hwnd):
     if process_name:
         return process_name in _OFFICE_PROCESS_NAMES
     title_l = _window_text(hwnd).lower()
-    return "microsoft word" in title_l or "wps office" in title_l
+    return ("microsoft word" in title_l or "microsoft excel" in title_l or
+            "wps office" in title_l)
 
 
 def _window_is_word(hwnd):
@@ -1002,6 +1003,15 @@ def _window_is_word(hwnd):
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return _process_exe_name(pid.value) == "winword.exe"
+
+
+def _window_is_excel(hwnd):
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return False
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _process_exe_name(pid.value) == "excel.exe"
 
 
 def _word_window_diag(hwnd):
@@ -1062,7 +1072,7 @@ def _tooltip_window_diag(hwnd):
 
 
 def _tooltip_event_candidate(hwnd):
-    """日志候选：已知 tooltip 或 Word/WPS 的 SHOW/HIDE，未知类也先留证据。"""
+    """日志候选：已知 tooltip 或 Word/Excel/WPS 的 SHOW/HIDE，未知类也先留证据。"""
     hwnd = int(hwnd or 0)
     if not hwnd:
         return False
@@ -4190,6 +4200,7 @@ class TooltipHitThroughGuard:
     def _process_office_event(self, event, hwnd_value, _object, _child):
         root = int(user32.GetAncestor(hwnd_value, GA_ROOT) or hwnd_value)
         is_word = _window_is_word(hwnd_value) or _window_is_word(root)
+        is_excel = _window_is_excel(hwnd_value) or _window_is_excel(root)
         if not (_window_is_office(hwnd_value) or _window_is_office(root)):
             return
         point = wt.POINT()
@@ -4205,8 +4216,8 @@ class TooltipHitThroughGuard:
         result = None
         attempts = 0
         actionable = False
-        if is_word:
-            actionable = before_above or event in _WORD_MENU_EVENT_IDS
+        if is_word or is_excel:
+            actionable = before_above or event in _OFFICE_MENU_EVENT_IDS
             if event == 0x800B and not before_above:
                 style = user32.GetWindowLongPtrW(hwnd_value, -20) & 0xFFFFFFFF
                 actionable = bool(
@@ -4225,7 +4236,7 @@ class TooltipHitThroughGuard:
             ("office", event, hwnd_value, root, before_above,
              after_above, result, attempts),
             lambda: (
-                f"EVENT {_WORD_EVENT_NAMES.get(event, hex(event))} "
+                f"EVENT {_OFFICE_EVENT_NAMES.get(event, hex(event))} "
                 f"object={int(_object or 0)} child={int(_child or 0)} "
                 f"hwnd={_word_window_diag(hwnd_value)} root={_word_window_diag(root)} "
                 f"cursor=({point.x},{point.y}) "
